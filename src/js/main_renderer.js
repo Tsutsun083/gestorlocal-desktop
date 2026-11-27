@@ -53,10 +53,10 @@ function setupKeyboardShortcuts() {
 function aplicarPermisos() {
     const rol = usuarioActual?.rol;
     if (rol === 'vendedor') {
-        const prohibidos = ['[data-page="compras"]', '[data-page="reportes"]'];
+        const prohibidos = ['[data-page="productos"]', '[data-page="compras"]', '[data-page="reportes"]'];
         prohibidos.forEach(selector => {
             const el = document.querySelector(selector);
-            if (el) el.style.display = 'none'; // ¡Pa' fuera!
+            if (el) el.style.display = 'none';
         });
         
         // Si estaba en dashboard o productos, lo mandamos a ventas
@@ -65,6 +65,56 @@ function aplicarPermisos() {
             document.querySelector('[data-page="ventas"]')?.click();
         }
     }
+}
+
+function mostrarModalCambioClaveObligatorio() {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,.75);z-index:20000;padding:20px;';
+        overlay.innerHTML = `
+            <section role="dialog" aria-modal="true" aria-labelledby="titulo-cambio-clave"
+                style="background:white;color:#1e293b;width:100%;max-width:420px;padding:24px;border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.25);">
+                <h2 id="titulo-cambio-clave">Crea una contraseña nueva</h2>
+                <p>Debes cambiar la contraseña inicial antes de acceder al sistema.</p>
+                <label for="nueva-clave-obligatoria">Nueva contraseña (mínimo 8 caracteres)</label>
+                <input id="nueva-clave-obligatoria" type="password" class="form-control" autocomplete="new-password">
+                <label for="confirmar-clave-obligatoria" style="display:block;margin-top:12px;">Confirmar contraseña</label>
+                <input id="confirmar-clave-obligatoria" type="password" class="form-control" autocomplete="new-password">
+                <p id="error-cambio-clave" role="alert" style="color:#dc2626;"></p>
+                <button id="guardar-clave-obligatoria" class="btn btn-primary" style="width:100%;margin-top:12px;">Guardar y continuar</button>
+            </section>
+        `;
+        document.body.appendChild(overlay);
+        const clave = overlay.querySelector('#nueva-clave-obligatoria');
+        const confirmar = overlay.querySelector('#confirmar-clave-obligatoria');
+        const boton = overlay.querySelector('#guardar-clave-obligatoria');
+        const error = overlay.querySelector('#error-cambio-clave');
+
+        boton.addEventListener('click', async () => {
+            if (clave.value.length < 8) {
+                error.textContent = 'La contraseña debe tener al menos 8 caracteres.';
+                clave.focus();
+                return;
+            }
+            if (clave.value !== confirmar.value) {
+                error.textContent = 'Las contraseñas no coinciden.';
+                confirmar.focus();
+                return;
+            }
+
+            boton.disabled = true;
+            try {
+                await window.electronAPI.cambiarClaveObligatoria(clave.value);
+                overlay.remove();
+                resolve();
+            } catch (requestError) {
+                console.error('Error cambiando la contraseña inicial:', requestError);
+                error.textContent = requestError.message || 'No se pudo guardar la contraseña.';
+                boton.disabled = false;
+            }
+        });
+        clave.focus();
+    });
 }
 
 // ============================================
@@ -130,7 +180,16 @@ async function mostrarPantallaLogin() {
             }
             try {
                 const res = await validarLogin(user, pass);
-                if (res.success) {
+                if (res.estado === 'CAMBIO_CLAVE_REQUERIDO') {
+                    setUsuarioActual(res.usuario);
+                    localStorage.setItem('rol', res.usuario.rol);
+                    await mostrarModalCambioClaveObligatorio();
+                } else if (!res.success) {
+                    mostrarNotificacion(res.message || 'Usuario o clave incorrectos', 'error');
+                    return;
+                }
+
+                if (res.success || res.estado === 'CAMBIO_CLAVE_REQUERIDO') {
                     setUsuarioActual(res.usuario);
                     localStorage.setItem('rol', res.usuario.rol);
                     document.getElementById('login-overlay').remove();
@@ -166,7 +225,7 @@ function setupNavigation() {
             const page = this.getAttribute('data-page');
             const rol = usuarioActual?.rol;
             
-            if (rol === 'vendedor' && (page === 'compras' || page === 'reportes')) {
+            if (rol === 'vendedor' && (page === 'productos' || page === 'compras' || page === 'reportes')) {
                 mostrarNotificacion('No tienes permiso para entrar ahí.', 'error');
                 return;
             }
@@ -228,6 +287,10 @@ document.addEventListener('DOMContentLoaded', async function() {
         console.warn('⚠️ electronAPI no disponible');
         return;
     }
+
+    window.electronAPI.onAutoSalesExportError((message) => {
+        mostrarNotificacion(`No se pudo generar/archivar el corte automático: ${message}`, 'error');
+    });
 
     await mostrarPantallaLogin();
 

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
@@ -8,25 +8,89 @@ let mainWindow;
 let db;
 let dbReadyPromise;
 let dbResolve;
+let dbReject;
+let sesionActiva = null;
+let cierreAppEnProgreso = false;
+let exportacionVentasEnCurso = false;
 
-// Promesa que se resolverá cuando la BD esté lista
-dbReadyPromise = new Promise((resolve) => {
+dbReadyPromise = new Promise((resolve, reject) => {
   dbResolve = resolve;
+  dbReject = reject;
 });
 
-// Función para encriptar claves y que no queden en texto plano
-function encriptarClave(clave) {
-    return crypto.createHash('sha256').update(clave).digest('hex');
+function generarCredenciales(clave) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(clave, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verificarClave(clave, hashGuardado, salt) {
+  if (!salt) {
+    const hashAnterior = crypto.createHash('sha256').update(clave).digest('hex');
+    const esperado = Buffer.from(hashGuardado, 'hex');
+    const recibido = Buffer.from(hashAnterior, 'hex');
+    return esperado.length === recibido.length && crypto.timingSafeEqual(esperado, recibido);
+  }
+
+  const esperado = Buffer.from(hashGuardado, 'hex');
+  if (esperado.length !== 64) return false;
+  const recibido = crypto.scryptSync(clave, salt, 64);
+  return crypto.timingSafeEqual(esperado, recibido);
+}
+
+function registrarIPC(channel, roles, handler, permitirCambioClave = false) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (!sesionActiva || event.sender.id !== sesionActiva.webContentsId) {
+      throw new Error('Se requiere una sesión activa para realizar esta operación.');
+    }
+    if (sesionActiva.debeCambiarClave && !permitirCambioClave) {
+      throw new Error('Debes cambiar tu contraseña antes de continuar.');
+    }
+    if (roles && !roles.includes(sesionActiva.rol)) {
+      throw new Error('No tienes permiso para realizar esta operación.');
+    }
+    return handler(event, ...args);
+  });
+}
+
+function registrarIPCPublico(channel, handler) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (event.sender !== mainWindow?.webContents) {
+      throw new Error('Origen IPC no autorizado.');
+    }
+    return handler(event, ...args);
+  });
 }
 // ============================================
 // BASE DE DATOS
 // ============================================
+function getDatabasePath() {
+  if (app.isPackaged) {
+    return path.join(app.getPath('userData'), 'gestorlocal.db');
+  }
+  return path.join(__dirname, 'src', 'database', 'gestorlocal.db');
+}
+
 function initDatabase() {
   return new Promise((resolve, reject) => {
-    const dbPath = path.join(__dirname, 'src/database/gestorlocal.db');
+    const dbPath = getDatabasePath();
+    if (app.isPackaged && !fs.existsSync(dbPath)) {
+      try {
+        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+        const bundledDbPath = path.join(__dirname, 'src', 'database', 'gestorlocal.db');
+        if (fs.existsSync(bundledDbPath)) {
+          fs.writeFileSync(dbPath, fs.readFileSync(bundledDbPath));
+        }
+      } catch (err) {
+        reject(err);
+        return;
+      }
+    }
+
     db = new sqlite3.Database(dbPath, (err) => {
       if (err) {
         console.error('❌ Error:', err);
+        dbReject(err);
         reject(err);
         return;
       }
@@ -37,12 +101,217 @@ function initDatabase() {
       db.run("PRAGMA synchronous = NORMAL");
       
       crearTablas()
+        .then(() => ejecutar('DELETE FROM usuario_actual'))
+        .then(() => {
+          return migrarEsquema();
+        })
         .then(() => {
           crearIndices();
+          return asegurarIndiceProductosFTS();
+        })
+        .then(() => asegurarUsuariosIniciales())
+        .then(() => {
           dbResolve();
           resolve();
         })
-        .catch(reject);
+        .catch((initError) => {
+          dbReject(initError);
+          reject(initError);
+        });
+    });
+  });
+}
+
+function ejecutar(sql, parametros = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, parametros, function(error) {
+      if (error) reject(error);
+      else resolve(this);
+    });
+  });
+}
+
+function consultar(sql, parametros = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, parametros, (error, row) => {
+      if (error) reject(error);
+      else resolve(row);
+    });
+  });
+}
+
+function consultarTodos(sql, parametros = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, parametros, (error, rows) => {
+      if (error) reject(error);
+      else resolve(rows);
+    });
+  });
+}
+
+async function agregarColumnasSiFaltan(tabla, columnas) {
+  const existentes = await consultarTodos(`PRAGMA table_info(${tabla})`);
+  const nombres = new Set(existentes.map(columna => columna.name));
+  for (const columna of columnas) {
+    if (!nombres.has(columna.nombre)) {
+      await ejecutar(`ALTER TABLE ${tabla} ADD COLUMN ${columna.definicion}`);
+    }
+  }
+}
+
+async function migrarDetallesVentaACascade() {
+  const tabla = await consultar(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'venta_detalles'"
+  );
+  if (!tabla?.sql || /ON\s+DELETE\s+CASCADE/i.test(tabla.sql)) return;
+
+  await ejecutar('BEGIN TRANSACTION');
+  try {
+    await ejecutar(`CREATE TABLE venta_detalles_migracion (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      venta_id INTEGER,
+      producto_id INTEGER,
+      cantidad REAL NOT NULL,
+      precio_unitario REAL NOT NULL,
+      subtotal REAL NOT NULL,
+      tipo_ingreso TEXT,
+      unidad TEXT,
+      tasa_bcv REAL DEFAULT 1.0,
+      FOREIGN KEY (venta_id) REFERENCES ventas(id) ON DELETE CASCADE,
+      FOREIGN KEY (producto_id) REFERENCES productos(id)
+    )`);
+    await ejecutar(`INSERT INTO venta_detalles_migracion
+      (id, venta_id, producto_id, cantidad, precio_unitario, subtotal, tipo_ingreso, unidad, tasa_bcv)
+      SELECT id, venta_id, producto_id, cantidad, precio_unitario, subtotal, tipo_ingreso, unidad, tasa_bcv
+      FROM venta_detalles`);
+    await ejecutar('DROP TABLE venta_detalles');
+    await ejecutar('ALTER TABLE venta_detalles_migracion RENAME TO venta_detalles');
+    await ejecutar('CREATE INDEX IF NOT EXISTS idx_venta_det_producto ON venta_detalles(producto_id)');
+    await ejecutar('COMMIT');
+  } catch (error) {
+    await ejecutar('ROLLBACK');
+    throw error;
+  }
+}
+
+async function migrarEstadosYRecepcionesCompra() {
+  await agregarColumnasSiFaltan('detalle_compra', [
+    { nombre: 'cantidad_recibida', definicion: 'cantidad_recibida REAL NOT NULL DEFAULT 0' }
+  ]);
+
+  const tabla = await consultar(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ordenes_compra'"
+  );
+  if (!tabla?.sql || !/['"]parcial['"]/i.test(tabla.sql) || !/['"]completada['"]/i.test(tabla.sql)) {
+    await ejecutar('PRAGMA foreign_keys = OFF');
+    let transaccionIniciada = false;
+    try {
+      await ejecutar('BEGIN TRANSACTION');
+      transaccionIniciada = true;
+      await ejecutar(`CREATE TABLE ordenes_compra_migracion (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        proveedor_id INTEGER,
+        fecha_orden DATETIME DEFAULT CURRENT_TIMESTAMP,
+        fecha_recibido DATETIME,
+        estado TEXT DEFAULT 'pendiente' CHECK(estado IN ('pendiente','parcial','completada','cancelado')),
+        total REAL,
+        observaciones TEXT,
+        FOREIGN KEY (proveedor_id) REFERENCES proveedores(id)
+      )`);
+      await ejecutar(`INSERT INTO ordenes_compra_migracion
+        (id, proveedor_id, fecha_orden, fecha_recibido, estado, total, observaciones)
+        SELECT id, proveedor_id, fecha_orden, fecha_recibido,
+          CASE WHEN estado = 'recibido' THEN 'completada' ELSE estado END,
+          total, observaciones
+        FROM ordenes_compra`);
+      await ejecutar('DROP TABLE ordenes_compra');
+      await ejecutar('ALTER TABLE ordenes_compra_migracion RENAME TO ordenes_compra');
+      await ejecutar(`UPDATE detalle_compra
+        SET cantidad_recibida = cantidad
+        WHERE orden_id IN (SELECT id FROM ordenes_compra WHERE estado = 'completada')`);
+      await ejecutar('COMMIT');
+      transaccionIniciada = false;
+    } catch (error) {
+      if (transaccionIniciada) await ejecutar('ROLLBACK');
+      throw error;
+    } finally {
+      await ejecutar('PRAGMA foreign_keys = ON');
+    }
+  } else {
+    await ejecutar(`UPDATE detalle_compra
+      SET cantidad_recibida = cantidad
+      WHERE cantidad_recibida = 0
+        AND orden_id IN (SELECT id FROM ordenes_compra WHERE estado = 'completada')`);
+  }
+}
+
+async function migrarEsquema() {
+  await agregarColumnasSiFaltan('configuracion', [
+    { nombre: 'rif', definicion: 'rif TEXT' },
+    { nombre: 'pago_movil_info', definicion: 'pago_movil_info TEXT' },
+    { nombre: 'tema', definicion: "tema TEXT DEFAULT 'claro'" },
+    { nombre: 'color_primario', definicion: "color_primario TEXT DEFAULT '#2563eb'" }
+  ]);
+  await agregarColumnasSiFaltan('ventas', [
+    { nombre: 'tasa_bcv', definicion: 'tasa_bcv REAL DEFAULT 1.0' }
+  ]);
+  await agregarColumnasSiFaltan('usuarios', [
+    { nombre: 'password_salt', definicion: 'password_salt TEXT' },
+    { nombre: 'debe_cambiar_clave', definicion: 'debe_cambiar_clave INTEGER NOT NULL DEFAULT 1' }
+  ]);
+  await migrarDetallesVentaACascade();
+  await migrarEstadosYRecepcionesCompra();
+  await ejecutar(`CREATE TRIGGER IF NOT EXISTS tr_ordenes_estado_update
+    AFTER UPDATE OF estado ON ordenes_compra
+    BEGIN
+      INSERT INTO logs_auditoria (usuario, tabla, registro_id, accion, campo, valor_anterior, valor_nuevo)
+      VALUES (COALESCE((SELECT id FROM usuario_actual LIMIT 1), 0), 'ordenes_compra',
+        NEW.id, 'UPDATE', 'estado', OLD.estado, NEW.estado);
+    END`);
+  await ejecutar(`CREATE TRIGGER IF NOT EXISTS tr_ordenes_total_update
+    AFTER UPDATE OF total ON ordenes_compra
+    BEGIN
+      INSERT INTO logs_auditoria (usuario, tabla, registro_id, accion, campo, valor_anterior, valor_nuevo)
+      VALUES (COALESCE((SELECT id FROM usuario_actual LIMIT 1), 0), 'ordenes_compra',
+        NEW.id, 'UPDATE', 'total', OLD.total, NEW.total);
+    END`);
+  const erroresFK = await consultarTodos('PRAGMA foreign_key_check');
+  if (erroresFK.length > 0) {
+    throw new Error(`La migración dejó ${erroresFK.length} relaciones foráneas inválidas.`);
+  }
+}
+
+async function asegurarUsuariosIniciales() {
+  const fila = await consultar('SELECT COUNT(*) AS cantidad FROM usuarios');
+  if (fila.cantidad > 0) return;
+
+  for (const usuario of [
+    { username: 'admin', password: 'admin123', rol: 'admin' },
+    { username: 'vendedor', password: 'ventas123', rol: 'vendedor' }
+  ]) {
+    const credenciales = generarCredenciales(usuario.password);
+    await ejecutar(
+      `INSERT INTO usuarios (username, password, password_salt, debe_cambiar_clave, rol)
+       VALUES (?, ?, ?, 1, ?)`,
+      [usuario.username, credenciales.hash, credenciales.salt, usuario.rol]
+    );
+  }
+  console.log('Usuarios iniciales creados; deben cambiar su contraseña al ingresar.');
+}
+
+function asegurarIndiceProductosFTS() {
+  return new Promise((resolve, reject) => {
+    db.get('PRAGMA user_version', (err, row) => {
+      if (err) return reject(err);
+      if ((row?.user_version || 0) >= 1) return resolve();
+
+      db.run("INSERT INTO productos_fts(productos_fts) VALUES('rebuild')", (rebuildError) => {
+        if (rebuildError) return reject(rebuildError);
+        db.run('PRAGMA user_version = 1', (versionError) => {
+          if (versionError) reject(versionError);
+          else resolve();
+        });
+      });
     });
   });
 }
@@ -61,23 +330,10 @@ function crearTablas() {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
-        rol TEXT NOT NULL CHECK(rol IN ('admin', 'vendedor'))
-      )`, (err) => {
-        if (err) return reject(err);
-
-        // Insertar usuarios iniciales si la tabla está vacía
-        db.get("SELECT COUNT(*) as count FROM usuarios", (err, row) => {
-          if (row && row.count === 0) {
-            const stmt = db.prepare("INSERT INTO usuarios (username, password, rol) VALUES (?, ?, ?)");
-            const adminClave = encriptarClave("admin123");
-            const vendedorClave = encriptarClave("ventas123");
-            stmt.run("admin", adminClave, "admin");
-            stmt.run("vendedor", vendedorClave, "vendedor");
-            stmt.finalize();
-            console.log("✅ Usuarios iniciales creados y encriptados");
-          }
-        });
-      });
+        rol TEXT NOT NULL CHECK(rol IN ('admin', 'vendedor')),
+        password_salt TEXT,
+        debe_cambiar_clave INTEGER NOT NULL DEFAULT 1
+      )`);
 
       // ==================================================
       // CATEGORÍAS
@@ -167,7 +423,7 @@ function crearTablas() {
         tipo_ingreso TEXT,
         unidad TEXT,
         tasa_bcv REAL DEFAULT 1.0,
-        FOREIGN KEY (venta_id) REFERENCES ventas(id),
+        FOREIGN KEY (venta_id) REFERENCES ventas(id) ON DELETE CASCADE,
         FOREIGN KEY (producto_id) REFERENCES productos(id)
       )`);
 
@@ -179,7 +435,7 @@ function crearTablas() {
         proveedor_id INTEGER,
         fecha_orden DATETIME DEFAULT CURRENT_TIMESTAMP,
         fecha_recibido DATETIME,
-        estado TEXT DEFAULT 'pendiente' CHECK(estado IN ('pendiente','recibido','cancelado')),
+        estado TEXT DEFAULT 'pendiente' CHECK(estado IN ('pendiente','parcial','completada','cancelado')),
         total REAL,
         observaciones TEXT,
         FOREIGN KEY (proveedor_id) REFERENCES proveedores(id)
@@ -192,9 +448,40 @@ function crearTablas() {
         cantidad REAL NOT NULL,
         precio_unitario REAL NOT NULL,
         subtotal REAL NOT NULL,
+        cantidad_recibida REAL NOT NULL DEFAULT 0,
         FOREIGN KEY (orden_id) REFERENCES ordenes_compra(id),
         FOREIGN KEY (producto_id) REFERENCES productos(id)
       )`);
+
+      db.run(`CREATE TABLE IF NOT EXISTS ventas_archivadas (
+        id INTEGER PRIMARY KEY,
+        fecha DATETIME,
+        total REAL,
+        metodo_pago TEXT,
+        subtotal REAL,
+        descuento REAL DEFAULT 0,
+        cliente_id INTEGER,
+        tasa_bcv REAL,
+        cliente_nombre TEXT,
+        archivado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+
+      db.run(`CREATE TABLE IF NOT EXISTS venta_detalles_archivadas (
+        id INTEGER PRIMARY KEY,
+        venta_id INTEGER NOT NULL,
+        producto_id INTEGER,
+        producto_nombre TEXT,
+        cantidad REAL NOT NULL,
+        precio_unitario REAL NOT NULL,
+        subtotal REAL NOT NULL,
+        tipo_ingreso TEXT,
+        unidad TEXT,
+        tasa_bcv REAL
+      )`);
+      db.run(`CREATE INDEX IF NOT EXISTS idx_venta_detalles_archivadas_venta
+        ON venta_detalles_archivadas(venta_id)`);
+      db.run(`CREATE INDEX IF NOT EXISTS idx_ventas_archivadas_fecha
+        ON ventas_archivadas(fecha)`);
 
       // ==================================================
       // CONFIGURACIÓN
@@ -223,44 +510,6 @@ function crearTablas() {
       });
 
       // ==================================================
-      // MIGRACIONES (por si la BD es antigua)
-      // ==================================================
-      db.all("PRAGMA table_info(configuracion)", (err, columns) => {
-        if (!err && columns) {
-          const cols = columns.map(c => c.name);
-          const migraciones = [
-            { name: 'rif', sql: "ALTER TABLE configuracion ADD COLUMN rif TEXT" },
-            { name: 'pago_movil_info', sql: "ALTER TABLE configuracion ADD COLUMN pago_movil_info TEXT" },
-            { name: 'tema', sql: "ALTER TABLE configuracion ADD COLUMN tema TEXT DEFAULT 'claro'" },
-            { name: 'color_primario', sql: "ALTER TABLE configuracion ADD COLUMN color_primario TEXT DEFAULT '#2563eb'" }
-          ];
-          migraciones.forEach(col => {
-            if (!cols.includes(col.name)) {
-              db.run(col.sql, (err) => {
-                if (!err) console.log(`✅ Columna ${col.name} agregada a configuracion`);
-              });
-            }
-          });
-        }
-      });
-      // ==================================================
-      // MIGRACIÓN: agregar columna tasa_bcv a ventas si no existe
-      // ==================================================
-      db.all("PRAGMA table_info(ventas)", (err, columns) => {
-        if (!err && columns) {
-          const cols = columns.map(c => c.name);
-          if (!cols.includes('tasa_bcv')) {
-            db.run("ALTER TABLE ventas ADD COLUMN tasa_bcv REAL DEFAULT 1.0", (err) => {
-              if (!err) {
-                console.log("✅ Columna tasa_bcv agregada exitosamente a la tabla ventas");
-              } else {
-                console.error("❌ Error agregando tasa_bcv a ventas:", err);
-              }
-            });
-          }
-        }
-      });
-      // ==================================================
       // BÚSQUEDA AVANZADA FTS5
       // ==================================================
       db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS productos_fts USING fts5(
@@ -268,18 +517,7 @@ function crearTablas() {
         descripcion,
         content=productos,
         content_rowid=id
-      )`, function(err) {
-        if (!err) {
-          // 🔥 SOLO poblar si FTS está vacío (evita duplicados en cada arranque)
-          db.get(`SELECT COUNT(*) as total FROM productos_fts`, (err, row) => {
-            if (!err && row.total === 0) {
-              db.run(`INSERT INTO productos_fts (rowid, nombre, descripcion) 
-                      SELECT id, nombre, descripcion FROM productos`);
-              console.log("✅ FTS5 poblado inicialmente");
-            }
-          });
-        }
-      });
+      )`);
 
       // Triggers FTS5 (mantener sincronizado)
       db.run(`CREATE TRIGGER IF NOT EXISTS productos_ai AFTER INSERT ON productos BEGIN
@@ -517,29 +755,41 @@ function createMainWindow() {
     backgroundColor: '#f8fafc'
   });
 
+  mainWindow.webContents.on('did-start-navigation', (event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && mainWindow && sesionActiva?.webContentsId === mainWindow.webContents.id) {
+      sesionActiva = null;
+      if (db) db.run('DELETE FROM usuario_actual');
+    }
+  });
   mainWindow.loadFile('index.html');
-  mainWindow.webContents.openDevTools();
-  initDatabase().catch(err => console.error('Error iniciando BD:', err));
+  if (!db) initDatabase().catch(err => console.error('Error iniciando BD:', err));
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => {
     mainWindow = null;
-    if (db) db.close();
+    sesionActiva = null;
   });
 }
 
 // ============================================
 // BACKUP
 // ============================================
-function realizarBackup(origen = null) {
-  if (!db) return { success: false, error: 'Base de datos no disponible' };
-  const dbPath = origen || path.join(__dirname, 'src/database/gestorlocal.db');
-  const backupDir = path.join(app.getPath('userData'), 'backups');
-  if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-  const fecha = new Date();
-  const sufijo = `${fecha.getFullYear()}-${(fecha.getMonth()+1).toString().padStart(2,'0')}-${fecha.getDate().toString().padStart(2,'0')}_${fecha.getHours().toString().padStart(2,'0')}-${fecha.getMinutes().toString().padStart(2,'0')}-${fecha.getSeconds().toString().padStart(2,'0')}`;
-  const backupPath = path.join(backupDir, `gestorlocal_${sufijo}.db`);
+async function realizarBackup(origen = null) {
   try {
+    await dbReadyPromise;
+    if (!db) throw new Error('Base de datos no disponible');
+
+    const dbPath = origen || getDatabasePath();
+    const backupDir = path.join(app.getPath('userData'), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    const fecha = new Date();
+    const sufijo = `${fecha.getFullYear()}-${(fecha.getMonth()+1).toString().padStart(2,'0')}-${fecha.getDate().toString().padStart(2,'0')}_${fecha.getHours().toString().padStart(2,'0')}-${fecha.getMinutes().toString().padStart(2,'0')}-${fecha.getSeconds().toString().padStart(2,'0')}`;
+    const backupPath = path.join(backupDir, `gestorlocal_${sufijo}.db`);
+    const checkpoint = await consultar('PRAGMA wal_checkpoint(FULL)');
+    if (!checkpoint || checkpoint.busy !== 0) {
+      throw new Error('SQLite no pudo vaciar completamente el WAL antes del respaldo.');
+    }
+
     fs.copyFileSync(dbPath, backupPath);
     console.log(`✅ Backup realizado en ${backupPath}`);
     return { success: true, path: backupPath };
@@ -560,12 +810,12 @@ async function withDbReady(fn) {
 // ============================================
 // MANEJADORES IPC - CONFIGURACIÓN
 // ============================================
-ipcMain.handle('init-database', async () => {
+registrarIPCPublico('init-database', async () => {
   await dbReadyPromise;
   return { success: true, message: 'BD ya inicializada' };
 });
 
-ipcMain.handle('get-configuracion', async () => {
+registrarIPC('get-configuracion', ['admin', 'vendedor'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.get(`SELECT * FROM configuracion WHERE id = 1`, [], (err, row) => {
       if (err) reject(err);
@@ -574,7 +824,7 @@ ipcMain.handle('get-configuracion', async () => {
   }));
 });
 
-ipcMain.handle('update-tasa-bcv', async (event, tasa) => {
+registrarIPC('update-tasa-bcv', ['admin'], async (event, tasa) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.run(`UPDATE configuracion SET tasa_bcv_actual = ?, fecha_actualizacion_tasa = CURRENT_TIMESTAMP WHERE id = 1`, [tasa], function(err) {
       if (err) reject(err);
@@ -583,12 +833,12 @@ ipcMain.handle('update-tasa-bcv', async (event, tasa) => {
   }));
 });
 
-ipcMain.handle('realizar-backup', async () => realizarBackup());
+registrarIPC('realizar-backup', ['admin'], async () => realizarBackup());
 
 // ============================================
 // MANEJADORES IPC - PRODUCTOS
 // ============================================
-ipcMain.handle('get-categorias', async () => {
+registrarIPC('get-categorias', ['admin', 'vendedor'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.all(`SELECT * FROM categorias WHERE activa = 1 ORDER BY orden`, [], (err, rows) => {
       if (err) reject(err);
@@ -597,7 +847,7 @@ ipcMain.handle('get-categorias', async () => {
   }));
 });
 
-ipcMain.handle('add-producto', async (event, producto) => {
+registrarIPC('add-producto', ['admin'], async (event, producto) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const { 
@@ -653,7 +903,7 @@ ipcMain.handle('add-producto', async (event, producto) => {
     });
   });
 });
-ipcMain.handle('get-productos', async () => {
+registrarIPC('get-productos', ['admin', 'vendedor'], async () => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       db.all(`
@@ -672,7 +922,10 @@ ipcMain.handle('get-productos', async () => {
   });
 });
 
-ipcMain.handle('buscar-productos-fts', async (event, termino) => {
+registrarIPC('buscar-productos-fts', ['admin', 'vendedor'], async (event, termino) => {
+  const consulta = crearConsultaFTSProductos(termino);
+  if (!consulta) return [];
+
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const query = `
@@ -691,7 +944,7 @@ ipcMain.handle('buscar-productos-fts', async (event, termino) => {
         WHERE p.activo = 1
         ORDER BY p.nombre
       `;
-      db.all(query, [termino], (err, rows) => {
+      db.all(query, [consulta], (err, rows) => {
         if (err) reject(err);
         else resolve(rows);
       });
@@ -699,7 +952,7 @@ ipcMain.handle('buscar-productos-fts', async (event, termino) => {
   });
 });
 
-ipcMain.handle('buscar-productos-filtros', async (event, filtros) => {
+registrarIPC('buscar-productos-filtros', ['admin'], async (event, filtros) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       let { nombre, categoria_id, marca, proveedor_id, precio_min_bs, precio_max_bs, limit, offset } = filtros;
@@ -786,7 +1039,7 @@ ipcMain.handle('buscar-productos-filtros', async (event, filtros) => {
   });
 });
 
-ipcMain.handle('update-producto', async (event, id, producto) => {
+registrarIPC('update-producto', ['admin'], async (event, id, producto) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const { 
@@ -853,7 +1106,7 @@ ipcMain.handle('update-producto', async (event, id, producto) => {
   });
 });
 
-ipcMain.handle('delete-producto', async (event, id) => {
+registrarIPC('delete-producto', ['admin'], async (event, id) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.run(`UPDATE productos SET activo = 0 WHERE id = ?`, [id], function(err) {
       if (err) reject(err);
@@ -862,7 +1115,7 @@ ipcMain.handle('delete-producto', async (event, id) => {
   }));
 });
 
-ipcMain.handle('get-productos-stock-bajo', async () => {
+registrarIPC('get-productos-stock-bajo', ['admin', 'vendedor'], async () => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       db.all(`
@@ -878,17 +1131,36 @@ ipcMain.handle('get-productos-stock-bajo', async () => {
   });
 });
 
+function crearConsultaFTSProductos(termino) {
+  const tokens = typeof termino === 'string' ? termino.match(/[\p{L}\p{N}]+/gu) || [] : [];
+  return tokens.map(token => `"${token.replace(/"/g, '""')}"*`).join(' AND ');
+}
 
 // ============================================
 // MANEJADORES IPC - VENTAS
 // ============================================
-ipcMain.handle('registrar-venta', async (event, ventaData) => {
+registrarIPC('registrar-venta', ['admin', 'vendedor'], async (event, ventaData) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const { items, total, metodoPago, clienteId } = ventaData; 
+    if (!Array.isArray(items) || items.length === 0) {
+      reject(new Error('La venta debe incluir al menos un producto.'));
+      return;
+    }
     
     db.get(`SELECT tasa_bcv_actual FROM configuracion WHERE id = 1`, (err, config) => {
       if (err) return reject(err);
       const tasaDelMomento = (config && config.tasa_bcv_actual) ? config.tasa_bcv_actual : 1;
+      const confirmarVenta = (ventaId) => {
+        db.run('COMMIT', (commitError) => {
+          if (commitError) {
+            db.run('ROLLBACK');
+            reject(commitError);
+            return;
+          }
+          verificarYExportarVentas();
+          resolve({ success: true, ventaId });
+        });
+      };
 
       db.serialize(() => {
         db.run('BEGIN TRANSACTION');
@@ -900,6 +1172,7 @@ ipcMain.handle('registrar-venta', async (event, ventaData) => {
           const ventaId = this.lastID;
           let pendientes = items.length;
           let error = false;
+          let stockInsuficiente = false;
           
           items.forEach(item => {
             const sql = `INSERT INTO venta_detalles (venta_id, producto_id, cantidad, precio_unitario, subtotal, tipo_ingreso, unidad) VALUES (?, ?, ?, ?, ?, ?, ?)`;
@@ -909,12 +1182,16 @@ ipcMain.handle('registrar-venta', async (event, ventaData) => {
               if (err) error = true;
               db.run(`UPDATE productos SET stock_actual = stock_actual - ? WHERE id = ? AND stock_actual >= ?`, [item.cantidad, item.producto_id, item.cantidad], function(err) {
                 if (err) error = true;
+                else if (this.changes !== 1) {
+                  error = true;
+                  stockInsuficiente = true;
+                }
                 pendientes--;
                 
                 if (pendientes === 0) {
                   if (error) { 
                       db.run('ROLLBACK'); 
-                      reject(new Error('Error en la venta')); 
+                      reject(new Error(stockInsuficiente ? 'Stock insuficiente para completar la venta' : 'Error en la venta'));
                   } else { 
                       if (metodoPago === 'credito' && clienteId) {
                           db.run(`UPDATE clientes SET deuda = deuda + ? WHERE id = ?`, [total, clienteId], (errDeuda) => {
@@ -922,15 +1199,11 @@ ipcMain.handle('registrar-venta', async (event, ventaData) => {
                                   db.run('ROLLBACK');
                                   reject(new Error('Error actualizando deuda del cliente'));
                               } else {
-                                  db.run('COMMIT'); 
-                                  verificarYExportarVentas(); 
-                                  resolve({ success: true, ventaId });
+                                      confirmarVenta(ventaId);
                               }
                           });
                       } else {
-                          db.run('COMMIT'); 
-                          verificarYExportarVentas(); 
-                          resolve({ success: true, ventaId }); 
+                          confirmarVenta(ventaId);
                       }
                   }
                 }
@@ -942,7 +1215,7 @@ ipcMain.handle('registrar-venta', async (event, ventaData) => {
     });
   }));
 });
-ipcMain.handle('get-ventas-dia', async () => {
+registrarIPC('get-ventas-dia', ['admin', 'vendedor'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const query = `SELECT COUNT(*) as cantidad, COALESCE(SUM(total), 0) as total FROM ventas WHERE fecha >= datetime('now', 'start of day') AND fecha < datetime('now', 'start of day', '+1 day') AND metodo_pago != 'credito'`;
     db.get(query, [], (err, row) => {
@@ -954,7 +1227,7 @@ ipcMain.handle('get-ventas-dia', async () => {
 // ============================================
 // HISTORIAL DE DEUDAS 
 // ============================================
-ipcMain.handle('get-detalles-deuda', async (event, clienteId) => {
+registrarIPC('get-detalles-deuda', ['admin', 'vendedor'], async (event, clienteId) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     // Cruzamos ventas, detalles y productos para traer la lista exacta
     const query = `
@@ -979,7 +1252,7 @@ ipcMain.handle('get-detalles-deuda', async (event, clienteId) => {
 // ============================================
 // MANEJADORES IPC - PROVEEDORES
 // ============================================
-ipcMain.handle('get-proveedores', async () => {
+registrarIPC('get-proveedores', ['admin'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.all(`SELECT * FROM proveedores ORDER BY nombre_empresa`, [], (err, rows) => {
       if (err) reject(err);
@@ -988,7 +1261,7 @@ ipcMain.handle('get-proveedores', async () => {
   }));
 });
 
-ipcMain.handle('add-proveedor', async (event, proveedor) => {
+registrarIPC('add-proveedor', ['admin'], async (event, proveedor) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const { rubro, nombre_empresa, nombre_contacto, telefono, direccion } = proveedor;
     db.run(`INSERT INTO proveedores (rubro, nombre_empresa, nombre_contacto, telefono, direccion) VALUES (?, ?, ?, ?, ?)`, [rubro, nombre_empresa, nombre_contacto, telefono, direccion], function(err) {
@@ -998,7 +1271,7 @@ ipcMain.handle('add-proveedor', async (event, proveedor) => {
   }));
 });
 
-ipcMain.handle('update-proveedor', async (event, id, proveedor) => {
+registrarIPC('update-proveedor', ['admin'], async (event, id, proveedor) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const { rubro, nombre_empresa, nombre_contacto, telefono, direccion } = proveedor;
     db.run(`UPDATE proveedores SET rubro=?, nombre_empresa=?, nombre_contacto=?, telefono=?, direccion=? WHERE id=?`, [rubro, nombre_empresa, nombre_contacto, telefono, direccion, id], function(err) {
@@ -1008,7 +1281,7 @@ ipcMain.handle('update-proveedor', async (event, id, proveedor) => {
   }));
 });
 
-ipcMain.handle('delete-proveedor', async (event, id) => {
+registrarIPC('delete-proveedor', ['admin'], async (event, id) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.run(`DELETE FROM proveedores WHERE id=?`, [id], function(err) {
       if (err) reject(err);
@@ -1020,9 +1293,13 @@ ipcMain.handle('delete-proveedor', async (event, id) => {
 // ============================================
 // MANEJADORES IPC - ÓRDENES DE COMPRA
 // ============================================
-ipcMain.handle('crear-orden-compra', async (event, ordenData) => {
+registrarIPC('crear-orden-compra', ['admin'], async (event, ordenData) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const { proveedor_id, observaciones, items } = ordenData;
+    if (!Array.isArray(items) || items.length === 0) {
+      reject(new Error('La orden debe incluir al menos un producto.'));
+      return;
+    }
     let total = items.reduce((sum, i) => sum + (i.cantidad * i.precio_unitario), 0);
     db.serialize(() => {
       db.run('BEGIN TRANSACTION');
@@ -1037,8 +1314,18 @@ ipcMain.handle('crear-orden-compra', async (event, ordenData) => {
             if (err) error = true;
             pendientes--;
             if (pendientes === 0) {
-              if (error) { db.run('ROLLBACK'); reject(new Error('Error al insertar detalles')); }
-              else { db.run('COMMIT'); resolve({ id: ordenId }); }
+              if (error) {
+                db.run('ROLLBACK', () => reject(new Error('Error al insertar detalles')));
+              } else {
+                db.run('COMMIT', commitError => {
+                  if (commitError) {
+                    db.run('ROLLBACK');
+                    reject(commitError);
+                  } else {
+                    resolve({ id: ordenId });
+                  }
+                });
+              }
             }
           });
         });
@@ -1047,30 +1334,123 @@ ipcMain.handle('crear-orden-compra', async (event, ordenData) => {
   }));
 });
 
-ipcMain.handle('recibir-orden', async (event, ordenId, itemsModificados) => {
+registrarIPC('recibir-orden', ['admin'], async (event, ordenId, itemsModificados) => {
   return withDbReady(() => new Promise((resolve, reject) => {
-    db.serialize(() => {
-      db.run('BEGIN TRANSACTION');
-      db.run(`UPDATE ordenes_compra SET estado='recibido', fecha_recibido=CURRENT_TIMESTAMP WHERE id=?`, [ordenId], function(err) {
-        if (err) { db.run('ROLLBACK'); reject(err); return; }
-        let pendientes = itemsModificados.length;
-        let error = false;
-        itemsModificados.forEach(item => {
-          db.run(`UPDATE productos SET stock_actual = stock_actual + ? WHERE id = ?`, [item.cantidadRecibida, item.producto_id], function(err) {
-            if (err) error = true;
-            pendientes--;
-            if (pendientes === 0) {
-              if (error) { db.run('ROLLBACK'); reject(new Error('Error al actualizar stock')); }
-              else { db.run('COMMIT'); resolve({ success: true }); }
+    if (!Array.isArray(itemsModificados) || itemsModificados.length === 0) {
+      reject(new Error('Indica al menos una línea y una cantidad para recibir.'));
+      return;
+    }
+
+    db.get('SELECT estado FROM ordenes_compra WHERE id = ?', [ordenId], (orderError, orden) => {
+      if (orderError) return reject(orderError);
+      if (!orden || !['pendiente', 'parcial'].includes(orden.estado)) {
+        return reject(new Error('La orden no existe o ya fue completada/cancelada.'));
+      }
+
+      db.all(
+        'SELECT id, producto_id, cantidad, cantidad_recibida FROM detalle_compra WHERE orden_id = ?',
+        [ordenId],
+        (detailsError, detalles) => {
+          if (detailsError) return reject(detailsError);
+          const detallePorId = new Map(detalles.map(detalle => [detalle.id, detalle]));
+          const idsRecibidos = new Set();
+          for (const item of itemsModificados) {
+            const cantidad = Number(item.cantidadRecibida);
+            const detalle = detallePorId.get(Number(item.detalle_id));
+            if (!detalle || idsRecibidos.has(detalle.id) || !Number.isFinite(cantidad) || cantidad <= 0 ||
+                cantidad > detalle.cantidad - detalle.cantidad_recibida) {
+              return reject(new Error('Una cantidad recibida es inválida o supera lo pendiente.'));
             }
+            idsRecibidos.add(detalle.id);
+          }
+
+          db.serialize(() => {
+            db.run('BEGIN IMMEDIATE', (beginError) => {
+              if (beginError) {
+                reject(beginError);
+                return;
+              }
+            let pendientes = itemsModificados.length;
+            let fallo = null;
+            const terminarLinea = () => {
+              pendientes--;
+              if (pendientes !== 0) return;
+              if (fallo) {
+                db.run('ROLLBACK', () => reject(fallo));
+                return;
+              }
+
+              db.all(
+                'SELECT cantidad, cantidad_recibida FROM detalle_compra WHERE orden_id = ?',
+                [ordenId],
+                (estadoError, lineas) => {
+                  if (estadoError) {
+                    db.run('ROLLBACK', () => reject(estadoError));
+                    return;
+                  }
+                  const estado = lineas.every(linea => linea.cantidad_recibida >= linea.cantidad)
+                    ? 'completada'
+                    : 'parcial';
+                  db.run(
+                    `UPDATE ordenes_compra
+                     SET estado = ?, fecha_recibido = CASE WHEN ? = 'completada' THEN CURRENT_TIMESTAMP ELSE NULL END
+                     WHERE id = ? AND estado IN ('pendiente', 'parcial')`,
+                    [estado, estado, ordenId],
+                    function(updateError) {
+                      if (updateError || this.changes !== 1) {
+                        db.run('ROLLBACK', () => reject(updateError || new Error('La orden cambió mientras se recibía.')));
+                        return;
+                      }
+                      db.run('COMMIT', (commitError) => {
+                        if (commitError) {
+                          db.run('ROLLBACK');
+                          reject(commitError);
+                        } else {
+                          resolve({ success: true, estado });
+                        }
+                      });
+                    }
+                  );
+                }
+              );
+            };
+
+            itemsModificados.forEach(item => {
+              const detalle = detallePorId.get(Number(item.detalle_id));
+              const cantidad = Number(item.cantidadRecibida);
+              db.run(
+                `UPDATE detalle_compra
+                 SET cantidad_recibida = cantidad_recibida + ?
+                 WHERE id = ? AND orden_id = ? AND cantidad_recibida + ? <= cantidad`,
+                [cantidad, detalle.id, ordenId, cantidad],
+                function(updateError) {
+                  if (updateError || this.changes !== 1) {
+                    fallo = updateError || new Error('La cantidad pendiente de una línea cambió.');
+                    terminarLinea();
+                    return;
+                  }
+                  db.run(
+                    'UPDATE productos SET stock_actual = stock_actual + ? WHERE id = ?',
+                    [cantidad, detalle.producto_id],
+                    function(stockError) {
+                      if (stockError || this.changes !== 1) {
+                        fallo = stockError || new Error('No se pudo actualizar el inventario del producto.');
+                      }
+                      terminarLinea();
+                    }
+                  );
+                }
+              );
+            });
+            });
           });
-        });
-      });
+        }
+      );
     });
   }));
 });
 
-ipcMain.handle('get-ordenes-compra', async () => {
+registrarIPC('get-ordenes-compra', ['admin'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const sql = `SELECT o.*, p.nombre_empresa FROM ordenes_compra o LEFT JOIN proveedores p ON o.proveedor_id = p.id ORDER BY o.fecha_orden DESC`;
     db.all(sql, [], (err, rows) => {
@@ -1080,7 +1460,7 @@ ipcMain.handle('get-ordenes-compra', async () => {
   }));
 });
 
-ipcMain.handle('get-orden-detalle', async (event, ordenId) => {
+registrarIPC('get-orden-detalle', ['admin'], async (event, ordenId) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const sql = `SELECT d.*, p.nombre FROM detalle_compra d JOIN productos p ON d.producto_id = p.id WHERE d.orden_id = ?`;
     db.all(sql, [ordenId], (err, rows) => {
@@ -1090,23 +1470,36 @@ ipcMain.handle('get-orden-detalle', async (event, ordenId) => {
   }));
 });
 
-ipcMain.handle('update-orden-compra', async (event, id, datos) => {
+registrarIPC('update-orden-compra', ['admin'], async (event, id, datos) => {
   return withDbReady(() => new Promise((resolve, reject) => {
-    const { estado, fecha_recibido } = datos;
-    db.run(`UPDATE ordenes_compra SET estado = ?, fecha_recibido = ? WHERE id = ?`, [estado, fecha_recibido || null, id], function(err) {
+    if (datos.estado !== 'cancelado') {
+      reject(new Error('Solo se permite cancelar una orden desde esta operación.'));
+      return;
+    }
+    db.run(`UPDATE ordenes_compra SET estado = 'cancelado'
+      WHERE id = ? AND estado = 'pendiente'`, [id], function(err) {
       if (err) reject(err);
+      else if (this.changes !== 1) reject(new Error('Solo se pueden cancelar órdenes pendientes.'));
       else resolve({ success: true });
     });
   }));
 });
 
-ipcMain.handle('update-orden-completa', async (event, ordenId, ordenData) => {
+registrarIPC('update-orden-completa', ['admin'], async (event, ordenId, ordenData) => {
   return withDbReady(() => new Promise((resolve, reject) => {
     const { proveedor_id, observaciones, items, total } = ordenData;
     db.serialize(() => {
       db.run('BEGIN TRANSACTION');
-      db.run(`UPDATE ordenes_compra SET proveedor_id = ?, observaciones = ?, total = ? WHERE id = ?`, [proveedor_id, observaciones, total, ordenId], function(err) {
+      db.run(`UPDATE ordenes_compra
+        SET proveedor_id = ?, observaciones = ?, total = ?
+        WHERE id = ? AND estado = 'pendiente'`,
+        [proveedor_id, observaciones, total, ordenId], function(err) {
         if (err) { db.run('ROLLBACK'); reject(err); return; }
+        if (this.changes !== 1) {
+          db.run('ROLLBACK');
+          reject(new Error('Solo se pueden editar órdenes pendientes.'));
+          return;
+        }
         db.run(`DELETE FROM detalle_compra WHERE orden_id = ?`, [ordenId], function(err) {
           if (err) { db.run('ROLLBACK'); reject(err); return; }
           let pendientes = items.length;
@@ -1132,7 +1525,7 @@ ipcMain.handle('update-orden-completa', async (event, ordenId, ordenData) => {
 // ============================================
 // MANEJADORES IPC - REPORTES
 // ============================================
-ipcMain.handle('get-historial-ventas', async () => {
+registrarIPC('get-historial-ventas', ['admin'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     db.all("SELECT ventas.*, clientes.nombre AS cliente_nombre FROM ventas LEFT JOIN clientes ON ventas.cliente_id = clientes.id ORDER BY fecha DESC LIMIT 100", [], (err, rows) => {
       if (err) reject(err);
@@ -1141,7 +1534,7 @@ ipcMain.handle('get-historial-ventas', async () => {
   }));
 });
 
-ipcMain.handle('get-totales-reportes', async () => {
+registrarIPC('get-totales-reportes', ['admin'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     // Excluimos el crédito de los 3 cálculos (hoy, semana y mes)
     const query = `
@@ -1149,7 +1542,12 @@ ipcMain.handle('get-totales-reportes', async () => {
         SUM(CASE WHEN date(fecha) = date('now', 'localtime') AND metodo_pago != 'credito' THEN total ELSE 0 END) as hoy, 
         SUM(CASE WHEN strftime('%Y-%W', fecha) = strftime('%Y-%W', 'now', 'localtime') AND metodo_pago != 'credito' THEN total ELSE 0 END) as semana, 
         SUM(CASE WHEN strftime('%m-%Y', fecha) = strftime('%m-%Y', 'now', 'localtime') AND metodo_pago != 'credito' THEN total ELSE 0 END) as mes 
-      FROM ventas`;
+      FROM (
+        SELECT fecha, total, metodo_pago FROM ventas
+        UNION ALL
+        SELECT fecha, total, metodo_pago FROM ventas_archivadas
+      )
+      WHERE fecha >= date('now', 'localtime', 'start of month', '-7 days')`;
     db.get(query, [], (err, row) => {
       if (err) reject(err);
       else resolve({ hoy: row?.hoy || 0, semana: row?.semana || 0, mes: row?.mes || 0 });
@@ -1157,15 +1555,42 @@ ipcMain.handle('get-totales-reportes', async () => {
   }));
 });
 
+registrarIPC('get-ventas-archivadas', ['admin'], async (event, paginacion = {}) => {
+  return withDbReady(async () => {
+    const limite = Math.min(Math.max(Number.parseInt(paginacion.limite, 10) || 100, 1), 500);
+    const desplazamiento = Math.max(Number.parseInt(paginacion.desplazamiento, 10) || 0, 0);
+    const [ventas, total] = await Promise.all([
+      consultarTodos(
+        `SELECT * FROM ventas_archivadas ORDER BY fecha DESC, id DESC LIMIT ? OFFSET ?`,
+        [limite, desplazamiento]
+      ),
+      consultar('SELECT COUNT(*) AS total FROM ventas_archivadas')
+    ]);
+    return { ventas, total: total.total, limite, desplazamiento };
+  });
+});
+
+registrarIPC('get-detalles-venta-archivada', ['admin'], async (event, ventaId) => {
+  return withDbReady(() => consultarTodos(
+    `SELECT * FROM venta_detalles_archivadas WHERE venta_id = ? ORDER BY id`,
+    [ventaId]
+  ));
+});
+
 // ============================================
 // CONTROL DE VENTANAS
 // ============================================
-ipcMain.on('minimize-window', () => mainWindow?.minimize());
-ipcMain.on('maximize-window', () => {
+ipcMain.on('minimize-window', (event) => {
+  if (event.sender === mainWindow?.webContents) mainWindow.minimize();
+});
+ipcMain.on('maximize-window', (event) => {
+  if (event.sender !== mainWindow?.webContents) return;
   if (mainWindow?.isMaximized()) mainWindow.unmaximize();
   else mainWindow?.maximize();
 });
-ipcMain.on('close-window', () => mainWindow?.close());
+ipcMain.on('close-window', (event) => {
+  if (event.sender === mainWindow?.webContents) mainWindow.close();
+});
 
 // ============================================
 // INICIO DE LA APLICACIÓN
@@ -1181,8 +1606,28 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
-  realizarBackup();
+app.on('before-quit', (event) => {
+  if (cierreAppEnProgreso) return;
+  event.preventDefault();
+  realizarBackup()
+    .then((resultado) => {
+      if (!resultado.success) {
+        console.error('No se pudo completar el respaldo al cerrar:', resultado.error);
+        dialog.showErrorBox('Error en el respaldo', resultado.error);
+      }
+    })
+    .catch((error) => console.error('Error al respaldar durante el cierre:', error))
+    .finally(() => {
+      cierreAppEnProgreso = true;
+      if (!db) {
+        app.quit();
+        return;
+      }
+      db.close((error) => {
+        if (error) console.error('Error cerrando SQLite:', error);
+        app.quit();
+      });
+    });
 });
 
 app.on('window-all-closed', () => {
@@ -1193,7 +1638,7 @@ app.on('window-all-closed', () => {
 // CLIENTES Y CUENTAS POR COBRAR
 // ============================================
 
-ipcMain.handle('get-clientes', async () => {
+registrarIPC('get-clientes', ['admin', 'vendedor'], async () => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       db.all("SELECT * FROM clientes ORDER BY nombre", [], (err, rows) => {
@@ -1203,7 +1648,7 @@ ipcMain.handle('get-clientes', async () => {
   });
 });
 
-ipcMain.handle('add-cliente', async (event, cliente) => {
+registrarIPC('add-cliente', ['admin', 'vendedor'], async (event, cliente) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const sql = `INSERT INTO clientes (nombre, ci, telefono) VALUES (?, ?, ?)`;
@@ -1214,7 +1659,7 @@ ipcMain.handle('add-cliente', async (event, cliente) => {
   });
 });
 
-ipcMain.handle('abonar-deuda', async (event, data) => {
+registrarIPC('abonar-deuda', ['admin', 'vendedor'], async (event, data) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const { clienteId, monto, metodoPago } = data;
@@ -1251,79 +1696,109 @@ ipcMain.handle('abonar-deuda', async (event, data) => {
   });
 });
 
-ipcMain.handle('asignar-deuda', async (event, data) => {
-  return new Promise((resolve, reject) => {
+registrarIPC('asignar-deuda', ['admin', 'vendedor'], async (event, data) => {
+  return withDbReady(() => new Promise((resolve, reject) => {
     const { clienteId, monto } = data;    
     db.run(`UPDATE clientes SET deuda = deuda + ? WHERE id = ?`, [monto, clienteId], (err) => {
       if (err) reject(err);
       else resolve({ success: true });
     });
-  });
+  }));
 });
 // ============================================
 // MANEJADORES IPC - LOGIN Y SEGURIDAD
 // ============================================
-ipcMain.handle('validar-login', async (event, { user, pass }) => {
-    return new Promise((resolve) => {
-        const claveEncriptada = encriptarClave(pass); // Encriptamos lo que metió el usuario
-        
-        db.get("SELECT id, username, rol FROM usuarios WHERE username = ? AND password = ?", 
-        [user, claveEncriptada], (err, row) => { // Comparamos con la base de datos
-            if (err) {
-                resolve({ success: false, message: "Error en la base de datos" });
-            } else if (row) {
-                resolve({ success: true, usuario: row });
-            } else {
-                resolve({ success: false, message: "Usuario o clave incorrectos" });
-            }
-        });
-    });
+registrarIPCPublico('validar-login', async (event, { user, pass }) => {
+  await dbReadyPromise;
+  const row = await consultar(
+    'SELECT id, username, rol, password, password_salt, debe_cambiar_clave FROM usuarios WHERE username = ?',
+    [String(user || '').trim()]
+  );
+  if (!row || typeof pass !== 'string' || !verificarClave(pass, row.password, row.password_salt)) {
+    return { success: false, message: 'Usuario o clave incorrectos' };
+  }
+
+  const debeCambiarClave = !row.password_salt || Number(row.debe_cambiar_clave) === 1;
+  if (!row.password_salt && Number(row.debe_cambiar_clave) !== 1) {
+    await ejecutar('UPDATE usuarios SET debe_cambiar_clave = 1 WHERE id = ?', [row.id]);
+  }
+
+  await ejecutar('DELETE FROM usuario_actual');
+  await ejecutar('INSERT INTO usuario_actual (id) VALUES (?)', [row.id]);
+  sesionActiva = {
+    id: row.id,
+    username: row.username,
+    rol: row.rol,
+    webContentsId: event.sender.id,
+    debeCambiarClave
+  };
+
+  if (debeCambiarClave) {
+    return { estado: 'CAMBIO_CLAVE_REQUERIDO', usuario: { id: row.id, username: row.username, rol: row.rol } };
+  }
+  return { success: true, usuario: { id: row.id, username: row.username, rol: row.rol } };
 });
 
-ipcMain.handle('set-usuario-actual', async (event, usuarioId) => {
-  return withDbReady(() => {
-    return new Promise((resolve, reject) => {
-      // Limpiar tabla e insertar el nuevo usuario
-      db.run("DELETE FROM temp.usuario_actual", (err) => {
-        if (err) reject(err);
-        else {
-          db.run("INSERT INTO temp.usuario_actual (id) VALUES (?)", [usuarioId], (err) => {
-            if (err) reject(err);
-            else resolve({ success: true });
-          });
-        }
-      });
-    });
-  });
+registrarIPC('cambiar-clave-obligatoria', ['admin', 'vendedor'], async (event, nuevaClave) => {
+  if (typeof nuevaClave !== 'string' || nuevaClave.length < 8) {
+    throw new Error('La contraseña debe tener al menos 8 caracteres.');
+  }
+  const credenciales = generarCredenciales(nuevaClave);
+  const resultado = await ejecutar(
+    `UPDATE usuarios SET password = ?, password_salt = ?, debe_cambiar_clave = 0
+     WHERE id = ? AND debe_cambiar_clave = 1`,
+    [credenciales.hash, credenciales.salt, sesionActiva.id]
+  );
+  if (resultado.changes !== 1) {
+    throw new Error('No se pudo actualizar la contraseña de esta sesión.');
+  }
+  sesionActiva.debeCambiarClave = false;
+  return { success: true };
+}, true);
+
+registrarIPC('cerrar-sesion', ['admin', 'vendedor'], async (event) => {
+  await ejecutar('DELETE FROM usuario_actual');
+  sesionActiva = null;
+  return { success: true };
+});
+
+registrarIPC('set-usuario-actual', ['admin', 'vendedor'], async (event, usuarioId) => {
+  if (Number(usuarioId) !== sesionActiva.id) {
+    throw new Error('No puedes asignar otra identidad a la sesión activa.');
+  }
+  await ejecutar('DELETE FROM usuario_actual');
+  await ejecutar('INSERT INTO usuario_actual (id) VALUES (?)', [sesionActiva.id]);
+  return { success: true };
 });
 
 // NUEVA FUNCIÓN: Actualizar usuarios
-ipcMain.handle('update-credenciales', async (event, { rol, nuevoUsuario, nuevaClave }) => {
-    return withDbReady(() => new Promise((resolve, reject) => {
-        const claveEncriptada = encriptarClave(nuevaClave);
-        db.run(
-            `UPDATE usuarios SET username = ?, password = ? WHERE rol = ?`, 
-            [nuevoUsuario, claveEncriptada, rol], 
-            function(err) {
-                if (err) {
-                    // Si da error por username duplicado (UNIQUE constraint)
-                    if (err.message.includes('UNIQUE')) {
-                        resolve({ success: false, message: 'Ese nombre de usuario ya está ocupado' });
-                    } else {
-                        reject(err);
-                    }
-                } else {
-                    resolve({ success: true });
-                }
-            }
-        );
-    }));
+registrarIPC('update-credenciales', ['admin'], async (event, { rol, nuevoUsuario, nuevaClave }) => {
+  if (!['admin', 'vendedor'].includes(rol) || !nuevoUsuario?.trim() ||
+      typeof nuevaClave !== 'string' || nuevaClave.length < 8) {
+    throw new Error('Usuario, contraseña o rol inválido.');
+  }
+  const credenciales = generarCredenciales(nuevaClave);
+  try {
+    const resultado = await ejecutar(
+      `UPDATE usuarios
+       SET username = ?, password = ?, password_salt = ?, debe_cambiar_clave = 0
+       WHERE rol = ?`,
+      [nuevoUsuario.trim(), credenciales.hash, credenciales.salt, rol]
+    );
+    if (resultado.changes !== 1) throw new Error('No se encontró el usuario para ese rol.');
+    return { success: true };
+  } catch (error) {
+    if (error.message.includes('UNIQUE')) {
+      return { success: false, message: 'Ese nombre de usuario ya está ocupado' };
+    }
+    throw error;
+  }
 });
 
 // ============================================
 // MANEJADORES IPC - EXPORTAR PDF MANUAL
 // ============================================
-ipcMain.handle('exportar-todas-ventas-pdf', async (event) => {
+registrarIPC('exportar-todas-ventas-pdf', ['admin'], async (event) => {
     const { dialog, BrowserWindow } = require('electron');
     const fs = require('fs');
 
@@ -1334,10 +1809,19 @@ ipcMain.handle('exportar-todas-ventas-pdf', async (event) => {
 
             // 2. Ahora sí, nos traemos todas las ventas
             const query = `
-                SELECT v.*, c.nombre as cliente_nombre 
-                FROM ventas v 
-                LEFT JOIN clientes c ON v.cliente_id = c.id
-                ORDER BY v.fecha DESC
+                SELECT id, fecha, total, metodo_pago, subtotal, descuento, cliente_id,
+                       tasa_bcv, cliente_nombre
+                FROM (
+                  SELECT v.id, v.fecha, v.total, v.metodo_pago, v.subtotal, v.descuento,
+                         v.cliente_id, v.tasa_bcv, c.nombre AS cliente_nombre
+                  FROM ventas v
+                  LEFT JOIN clientes c ON v.cliente_id = c.id
+                  UNION ALL
+                  SELECT id, fecha, total, metodo_pago, subtotal, descuento, cliente_id,
+                         tasa_bcv, cliente_nombre
+                  FROM ventas_archivadas
+                )
+                ORDER BY fecha DESC
             `;
             
             db.all(query, [], async (err, ventas) => {
@@ -1436,131 +1920,134 @@ ipcMain.handle('exportar-todas-ventas-pdf', async (event) => {
 // ============================================
 async function verificarYExportarVentas() {
     const limite = 500; // El número ideal de ventas para no guindar la PC
+    if (exportacionVentasEnCurso) return;
+    exportacionVentasEnCurso = true;
 
-    db.get("SELECT COUNT(*) as total FROM ventas", async (err, row) => {
-        if (err || !row || row.total < limite) return; // Si no ha llegado a 500, no hace nada
+    try {
+      const conteo = await consultar('SELECT COUNT(*) AS total FROM ventas');
+      if (!conteo || conteo.total < limite) return;
 
-        console.log(`¡Llegamos a ${limite} ventas! Generando PDF automático...`);
+      const [config, ventas] = await Promise.all([
+        consultar('SELECT tasa_bcv_actual FROM configuracion WHERE id = 1'),
+        consultarTodos(`SELECT v.*, c.nombre AS cliente_nombre
+          FROM ventas v LEFT JOIN clientes c ON v.cliente_id = c.id
+          ORDER BY v.id`)
+      ]);
+      if (ventas.length === 0) return;
 
-        // 1. Buscamos la tasa del BCV pa' poder hacer la conversión
-        db.get(`SELECT tasa_bcv_actual FROM configuracion WHERE id = 1`, [], (err, config) => {
-            const tasaBCV = (config && config.tasa_bcv_actual) ? config.tasa_bcv_actual : 1;
+      const tasaBCV = config?.tasa_bcv_actual || 1;
+      let htmlFilas = '';
+      let gananciaTotalUSD = 0;
+      let gananciaTotalBs = 0;
+      for (const venta of ventas) {
+        const cliente = venta.cliente_nombre || 'Consumidor Final';
+        const totalBs = Number(venta.total) || 0;
+        const totalUSD = totalBs / (venta.tasa_bcv || tasaBCV);
+        if (venta.metodo_pago !== 'credito') {
+          gananciaTotalUSD += totalUSD;
+          gananciaTotalBs += totalBs;
+        }
+        htmlFilas += `<tr><td>${venta.fecha}</td><td>${cliente}</td>
+          <td>${venta.metodo_pago || 'N/A'}</td><td>$${totalUSD.toFixed(2)}</td>
+          <td>Bs.${totalBs.toFixed(2)}</td></tr>`;
+      }
 
-            // 2. Buscamos todas las ventas con el nombre del cliente
-            const query = `
-                SELECT v.*, c.nombre as cliente_nombre 
-                FROM ventas v 
-                LEFT JOIN clientes c ON v.cliente_id = c.id
-            `;
-            
-            db.all(query, [], async (err, ventas) => {
-                if (err || ventas.length === 0) return;
+      const contenidoHTML = `<html><head><style>
+        body { font-family: Arial, sans-serif; padding: 20px; }
+        h2 { text-align: center; color: #1e293b; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 12px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f8fafc; }
+        .totales { margin-top: 20px; font-size: 18px; font-weight: bold; text-align: right; }
+      </style></head><body>
+        <h2>Reporte de Ventas Automático (Corte de ${limite} transacciones)</h2>
+        <p><strong>Fecha de corte:</strong> ${new Date().toLocaleString()}</p>
+        <table><thead><tr><th>Fecha</th><th>Cliente</th><th>Método de Pago</th>
+        <th>Total (USD)</th><th>Total (Bs)</th></tr></thead><tbody>${htmlFilas}</tbody></table>
+        <div class="totales"><p>Ganancia Total USD: $${gananciaTotalUSD.toFixed(2)}</p>
+        <p>Ganancia Total Bs: Bs.${gananciaTotalBs.toFixed(2)}</p></div>
+      </body></html>`;
 
-                let htmlFilas = '';
-                let gananciaTotalUSD = 0;
-                let gananciaTotalBs = 0;
+      const carpetaReportes = path.join(app.getPath('documents'), 'GestorLocal_Reportes');
+      fs.mkdirSync(carpetaReportes, { recursive: true });
+      const rutaPDF = path.join(carpetaReportes, `Corte_Ventas_${Date.now()}.pdf`);
+      const printWindow = new BrowserWindow({ show: false });
+      try {
+        await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(contenidoHTML)}`);
+        const pdf = await printWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' });
+        fs.writeFileSync(rutaPDF, pdf);
+      } finally {
+        if (!printWindow.isDestroyed()) printWindow.close();
+      }
 
-                // 3. Armamos las filas y sumamos los cobres con el arreglo que hicimos
-                ventas.forEach(venta => {
-                    const cliente = venta.cliente_nombre || 'Consumidor Final';
-                    const totalBs = parseFloat(venta.total) || 0; 
-                    const tasaUsar = venta.tasa_bcv || tasaBCV;
-                    const totalUSD = totalBs / tasaUsar; 
+      await archivarYEliminarVentas(ventas);
+      console.log(`✅ PDF y archivo de auditoría guardados: ${rutaPDF}`);
+    } catch (error) {
+      console.error('Error exportando o archivando ventas automáticamente:', error);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('auto-sales-export-error', error.message);
+      }
+    } finally {
+      exportacionVentasEnCurso = false;
+    }
+}
 
-                    if (venta.metodo_pago !== 'credito') {
-                        gananciaTotalUSD += totalUSD;
-                        gananciaTotalBs += totalBs;
-                    }
+async function archivarYEliminarVentas(ventas) {
+    const ids = ventas.map(venta => venta.id);
+    if (ids.length === 0) return;
+    const placeholders = ids.map(() => '?').join(', ');
 
-                    htmlFilas += `
-                        <tr>
-                            <td>${venta.fecha}</td>
-                            <td>${cliente}</td>
-                            <td>${venta.metodo_pago || 'N/A'}</td>
-                            <td>$${totalUSD.toFixed(2)}</td>
-                            <td>Bs.${totalBs.toFixed(2)}</td>
-                        </tr>
-                    `;
-                });
+    await ejecutar('BEGIN IMMEDIATE');
+    try {
+      const detallesEsperados = await consultar(
+        `SELECT COUNT(*) AS total FROM venta_detalles WHERE venta_id IN (${placeholders})`,
+        ids
+      );
+      await ejecutar(`INSERT OR IGNORE INTO ventas_archivadas
+        (id, fecha, total, metodo_pago, subtotal, descuento, cliente_id, tasa_bcv, cliente_nombre)
+        SELECT v.id, v.fecha, v.total, v.metodo_pago, v.subtotal, v.descuento, v.cliente_id,
+          v.tasa_bcv, c.nombre
+        FROM ventas v LEFT JOIN clientes c ON v.cliente_id = c.id
+        WHERE v.id IN (${placeholders})`, ids);
+      await ejecutar(`INSERT OR IGNORE INTO venta_detalles_archivadas
+        (id, venta_id, producto_id, producto_nombre, cantidad, precio_unitario, subtotal,
+         tipo_ingreso, unidad, tasa_bcv)
+        SELECT d.id, d.venta_id, d.producto_id, p.nombre, d.cantidad, d.precio_unitario,
+          d.subtotal, d.tipo_ingreso, d.unidad, d.tasa_bcv
+        FROM venta_detalles d LEFT JOIN productos p ON d.producto_id = p.id
+        WHERE d.venta_id IN (${placeholders})`, ids);
 
-                // 4. Preparamos el diseño del PDF
-                const contenidoHTML = `
-                    <html>
-                    <head>
-                        <style>
-                            body { font-family: Arial, sans-serif; padding: 20px; }
-                            h2 { text-align: center; color: #1e293b; }
-                            table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 12px; }
-                            th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-                            th { background-color: #f8fafc; }
-                            .totales { margin-top: 20px; font-size: 18px; font-weight: bold; text-align: right; }
-                        </style>
-                    </head>
-                    <body>
-                        <h2>Reporte de Ventas Automático (Corte de ${limite} transacciones)</h2>
-                        <p><strong>Fecha de corte:</strong> ${new Date().toLocaleString()}</p>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Fecha</th>
-                                    <th>Cliente</th>
-                                    <th>Método de Pago</th>
-                                    <th>Total (USD)</th>
-                                    <th>Total (Bs)</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${htmlFilas}
-                            </tbody>
-                        </table>
-                        <div class="totales">
-                            <p>Ganancia Total USD: $${gananciaTotalUSD.toFixed(2)}</p>
-                            <p>Ganancia Total Bs: Bs.${gananciaTotalBs.toFixed(2)}</p>
-                        </div>
-                    </body>
-                    </html>
-                `;
+      const archivadas = await consultar(
+        `SELECT COUNT(*) AS total FROM ventas_archivadas WHERE id IN (${placeholders})`,
+        ids
+      );
+      if (archivadas.total !== ids.length) {
+        throw new Error('No todas las ventas se copiaron al archivo de auditoría.');
+      }
+      const detallesArchivados = await consultar(
+        `SELECT COUNT(*) AS total FROM venta_detalles_archivadas WHERE venta_id IN (${placeholders})`,
+        ids
+      );
+      if (detallesArchivados.total !== detallesEsperados.total) {
+        throw new Error('No todos los detalles se copiaron al archivo de auditoría.');
+      }
 
-                // 5. Creamos la carpeta si no existe en "Mis Documentos"
-                const carpetaReportes = path.join(app.getPath('documents'), 'GestorLocal_Reportes');
-                if (!fs.existsSync(carpetaReportes)) {
-                    fs.mkdirSync(carpetaReportes, { recursive: true });
-                }
-
-                // Nombre único con la fecha exacta en milisegundos
-                const nombreArchivo = `Corte_Ventas_${Date.now()}.pdf`;
-                const rutaPDF = path.join(carpetaReportes, nombreArchivo);
-
-                // 6. Generamos el PDF de forma oculta
-                const printWindow = new BrowserWindow({ show: false });
-                await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(contenidoHTML)}`);
-                
-                try {
-                    const data = await printWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' });
-                    fs.writeFileSync(rutaPDF, data);
-                    printWindow.close();
-                    console.log(`✅ PDF guardado calladito en: ${rutaPDF}`);
-
-                    // 7. ¡La Limpieza! Borramos las ventas que acabamos de meter en el PDF
-                    const idsVentas = ventas.map(v => v.id).join(',');
-                    db.run(`DELETE FROM ventas WHERE id IN (${idsVentas})`, (err) => {
-                        if (!err) console.log('✅ Ventas borradas de la base de datos para ahorrar espacio.');
-                    });
-
-                } catch (error) {
-                    console.error("Error generando el PDF automático:", error);
-                    printWindow.close();
-                }
-            });
-        });
-    });
+      const borrado = await ejecutar(`DELETE FROM ventas WHERE id IN (${placeholders})`, ids);
+      if (borrado.changes !== ids.length) {
+        throw new Error('No se pudieron retirar todas las ventas archivadas.');
+      }
+      await ejecutar('COMMIT');
+    } catch (error) {
+      await ejecutar('ROLLBACK');
+      throw error;
+    }
 }
 
 // ============================================
 // MANEJADORES IPC - CONFIGURACION
 // ============================================
 
-ipcMain.handle('update-config', async (event, nuevosDatos) => {
+registrarIPC('update-config', ['admin'], async (event, nuevosDatos) => {
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
       const campos = Object.keys(nuevosDatos).map(k => `${k} = ?`).join(', ');
@@ -1575,7 +2062,7 @@ ipcMain.handle('update-config', async (event, nuevosDatos) => {
 });
 
 // Obtener lista de backups
-ipcMain.handle('listar-backups', async () => {
+registrarIPC('listar-backups', ['admin'], async () => {
     const backupDir = path.join(app.getPath('userData'), 'backups');
     if (!fs.existsSync(backupDir)) return [];
     const archivos = fs.readdirSync(backupDir);
@@ -1594,16 +2081,20 @@ ipcMain.handle('listar-backups', async () => {
 });
 
 // Obtener versión de la app (desde package.json)
-ipcMain.handle('get-app-version', () => {
+registrarIPCPublico('get-app-version', () => {
     return app.getVersion();
 });
 
 // Restaurar backup
-ipcMain.handle('restaurar-backup', async (event, backupPath) => {
+registrarIPC('restaurar-backup', ['admin'], async (event, backupPath) => {
     try {
-        const dbPath = path.join(__dirname, 'src/database/gestorlocal.db');
+        const dbPath = getDatabasePath();
         // Cerrar la base de datos actual
-        if (db) db.close();
+        if (db) {
+          await new Promise((resolve, reject) => {
+            db.close(error => error ? reject(error) : resolve());
+          });
+        }
         // Copiar backup al lugar original
         fs.copyFileSync(backupPath, dbPath);
         // Volver a conectar
@@ -1616,7 +2107,7 @@ ipcMain.handle('restaurar-backup', async (event, backupPath) => {
 });
 
 // Eliminar backup
-ipcMain.handle('eliminar-backup', async (event, backupPath) => {
+registrarIPC('eliminar-backup', ['admin'], async (event, backupPath) => {
     try {
         fs.unlinkSync(backupPath);
         return { success: true };
@@ -1626,7 +2117,7 @@ ipcMain.handle('eliminar-backup', async (event, backupPath) => {
     }
 });
 
-ipcMain.handle('get-versions', () => {
+registrarIPCPublico('get-versions', () => {
     return {
         electron: process.versions.electron,
         node: process.versions.node,

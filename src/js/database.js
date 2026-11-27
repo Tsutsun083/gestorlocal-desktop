@@ -136,6 +136,14 @@ export async function getTotalesReportes() {
     return await window.electronAPI.getTotalesReportes();
 }
 
+export async function getVentasArchivadas(paginacion) {
+    return await window.electronAPI.getVentasArchivadas(paginacion);
+}
+
+export async function getDetallesVentaArchivada(ventaId) {
+    return await window.electronAPI.getDetallesVentaArchivada(ventaId);
+}
+
 // ============================================
 // CLIENTES
 // ============================================

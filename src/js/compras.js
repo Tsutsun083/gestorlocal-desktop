@@ -61,10 +61,10 @@ async function cargarListaOrdenes() {
             <td>${orden.estado}</td>
             <td>${orden.total?.toFixed(2) || '0.00'} Bs</td>
             <td>
-              ${orden.estado === 'pendiente' ? `
-                <button class="btn-icon btn-editar" data-id="${orden.id}" title="Editar">✏️</button>
-                <button class="btn-icon btn-recibir" data-id="${orden.id}" title="Recibir">📦</button>
-                <button class="btn-icon btn-cancelar" data-id="${orden.id}" title="Cancelar">❌</button>
+              ${orden.estado === 'pendiente' || orden.estado === 'parcial' ? `
+                ${orden.estado === 'pendiente' ? `<button class="btn-icon btn-editar" data-id="${orden.id}" title="Editar">✏️</button>` : ''}
+                <button class="btn-icon btn-recibir" data-id="${orden.id}" title="Recibir pendiente">📦</button>
+                ${orden.estado === 'pendiente' ? `<button class="btn-icon btn-cancelar" data-id="${orden.id}" title="Cancelar">❌</button>` : ''}
               ` : ''}
               <button class="btn-icon btn-ver" data-id="${orden.id}" title="Ver detalle">👁️</button>
             </td>
@@ -433,7 +433,7 @@ async function mostrarModalRecibirOrden(ordenId) {
 
     let itemsEditables = items.map(item => ({
       ...item,
-      cantidadRecibir: item.cantidad
+      cantidadRecibir: item.cantidad - (item.cantidad_recibida || 0)
     }));
 
     const contenido = `
@@ -444,6 +444,7 @@ async function mostrarModalRecibirOrden(ordenId) {
           <tr>
             <th>Producto</th>
             <th>Cantidad pedida</th>
+            <th>Ya recibida</th>
             <th>Cantidad a recibir</th>
             <th>Precio unitario (USD)</th>
           </tr>
@@ -453,8 +454,9 @@ async function mostrarModalRecibirOrden(ordenId) {
             <tr data-index="${idx}">
               <td>${item.nombre}</td>
               <td>${item.cantidad}</td>
+              <td>${item.cantidad_recibida || 0}</td>
               <td>
-                <input type="number" step="0.01" min="0" value="${item.cantidadRecibir}" class="form-control cantidad-recibir" style="width:100px;" data-index="${idx}">
+                <input type="number" step="0.01" min="0" max="${item.cantidadRecibir}" value="${item.cantidadRecibir}" class="form-control cantidad-recibir" style="width:100px;" data-index="${idx}">
               </td>
               <td>${item.precio_unitario} USD</td>
             </tr>
@@ -474,7 +476,13 @@ async function mostrarModalRecibirOrden(ordenId) {
     inputs.forEach(input => {
       input.addEventListener('change', (e) => {
         const idx = parseInt(e.target.dataset.index);
-        const nuevaCantidad = parseFloat(e.target.value) || 0;
+        const nuevaCantidad = parseFloat(e.target.value);
+        const pendiente = itemsEditables[idx].cantidad - itemsEditables[idx].cantidad_recibida;
+        if (!Number.isFinite(nuevaCantidad) || nuevaCantidad < 0 || nuevaCantidad > pendiente) {
+          e.target.value = itemsEditables[idx].cantidadRecibir;
+          mostrarNotificacion(`La cantidad debe estar entre 0 y ${pendiente}.`, 'error');
+          return;
+        }
         itemsEditables[idx].cantidadRecibir = nuevaCantidad;
       });
     });
@@ -487,7 +495,7 @@ async function mostrarModalRecibirOrden(ordenId) {
       const itemsRecibir = itemsEditables
         .filter(item => item.cantidadRecibir > 0)
         .map(item => ({
-          producto_id: item.producto_id,
+          detalle_id: item.id,
           cantidadRecibida: item.cantidadRecibir
         }));
 
@@ -497,8 +505,12 @@ async function mostrarModalRecibirOrden(ordenId) {
       }
 
       try {
-        await recibirOrden(ordenId, itemsRecibir);
-        mostrarNotificacion('Orden recibida y stock actualizado');
+        const resultado = await recibirOrden(ordenId, itemsRecibir);
+        mostrarNotificacion(
+          resultado.estado === 'completada'
+            ? 'Orden completada y stock actualizado'
+            : 'Recepción parcial guardada y stock actualizado'
+        );
         modal.remove();
         await cargarListaOrdenes(); // refrescar la lista
       } catch (error) {

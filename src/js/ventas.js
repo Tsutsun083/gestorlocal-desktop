@@ -1,6 +1,6 @@
 // ventas.js - Funciones para el punto de venta
 
-import { productos, carritoVentas, setCarritoVentas, configuracion, calcularPrecioBs, redondearCantidad } from './state.js';
+import { carritoVentas, setCarritoVentas, configuracion, calcularPrecioBs } from './state.js';
 import { getProductos, registrarVenta, getClientes } from './database.js';
 import { crearModal, cerrarTodosLosModales, mostrarNotificacion } from './ui.js';
 import { clienteSeleccionado, setClienteSeleccionado } from './state.js';
@@ -98,47 +98,72 @@ export function loadVentas() {
 // BUSCADOR
 // ============================================
 let timeoutIdBusqueda;
+let solicitudBusqueda = 0;
+let productosEncontrados = new Map();
 
 function setupBuscadorVentas() {
     const buscador = document.getElementById('buscador-ventas');
-    if (!buscador) return;
+    const resultadosDiv = document.getElementById('resultados-busqueda');
+    if (!buscador || !resultadosDiv) return;
+
+    solicitudBusqueda++;
+    clearTimeout(timeoutIdBusqueda);
+    productosEncontrados.clear();
+
+    resultadosDiv.addEventListener('click', (event) => {
+        const card = event.target instanceof Element
+            ? event.target.closest('.producto-venta-card[data-producto-id]')
+            : null;
+        if (!card || !resultadosDiv.contains(card)) return;
+
+        const producto = productosEncontrados.get(card.dataset.productoId);
+        if (!producto) {
+            mostrarNotificacion('El producto ya no está disponible en los resultados. Vuelve a buscarlo.', 'error');
+            return;
+        }
+        seleccionarProducto(producto);
+    });
     
     buscador.addEventListener('input', (e) => {
         const termino = e.target.value.trim();
+        const solicitud = ++solicitudBusqueda;
         clearTimeout(timeoutIdBusqueda);
+        productosEncontrados.clear();
         
         if (termino.length < 2) {
-            document.getElementById('resultados-busqueda').innerHTML = 
-                '<div class="loading-message">Escribe al menos 2 caracteres...</div>';
+            resultadosDiv.innerHTML = '<div class="loading-message">Escribe al menos 2 caracteres...</div>';
             return;
         }
         
+        resultadosDiv.innerHTML = '<div class="loading-message">Buscando...</div>';
         timeoutIdBusqueda = setTimeout(() => {
-            buscarProductosVenta(termino);
+            buscarProductosVenta(termino, solicitud);
         }, 300);
     });
 }
 
-async function buscarProductosVenta(termino) {
+async function buscarProductosVenta(termino, solicitud) {
     const resultadosDiv = document.getElementById('resultados-busqueda');
+    if (!resultadosDiv || solicitud !== solicitudBusqueda) return;
     if (!termino || termino.trim().length < 2) {
         resultadosDiv.innerHTML = '<div class="loading-message">Escribe al menos 2 caracteres...</div>';
         return;
     }
     resultadosDiv.innerHTML = '<div class="loading-message">Buscando...</div>';
     try {
-        // Llamada al backend FTS5
         const resultados = await window.electronAPI.buscarProductosFTS(termino);
+        if (solicitud !== solicitudBusqueda || !resultadosDiv.isConnected) return;
         if (resultados.length === 0) {
             resultadosDiv.innerHTML = '<div class="loading-message">No se encontraron productos</div>';
             return;
         }
-        // Generar HTML (similar al actual, pero con datos del backend)
+
+        productosEncontrados = new Map(resultados.map(producto => [String(producto.id), producto]));
         resultadosDiv.innerHTML = resultados.map(p => {
             const precioBs = calcularPrecioBs(p);
             const stockClass = (p.stock_actual || 0) <= (p.stock_minimo || 5) ? 'stock-bajo' : 'stock-normal';
             return `
-                <div class="producto-venta-card" onclick="window.seleccionarProductoVenta(${p.id})">
+                <div class="producto-venta-card" data-producto-id="${p.id}">
                     <div class="producto-nombre">${p.nombre}</div>
                     <div class="producto-precio">${precioBs.toLocaleString()} Bs</div>
                     <div class="producto-stock ${stockClass}">
@@ -148,20 +173,21 @@ async function buscarProductosVenta(termino) {
             `;
         }).join('');
     } catch (error) {
+        if (solicitud !== solicitudBusqueda || !resultadosDiv.isConnected) return;
         console.error('Error en búsqueda FTS5:', error);
         resultadosDiv.innerHTML = '<div class="error-message">Error al buscar productos</div>';
     }
 }
 
-// Exponer globalmente para que funcione onclick
-window.seleccionarProductoVenta = seleccionarProducto;
-
 // ============================================
 // SELECCIÓN DE PRODUCTO (MODAL)
 // ============================================
-function seleccionarProducto(productoId) {
-    const producto = productos.find(p => p.id === productoId);
-    if (!producto) return;
+function seleccionarProducto(producto) {
+    const stockActual = Number(producto.stock_actual) || 0;
+    if (stockActual <= 0) {
+        mostrarNotificacion(`No hay existencias de ${producto.nombre}. Registra una compra antes de venderlo.`, 'error');
+        return;
+    }
 
     const precioBs = calcularPrecioBs(producto);
     const unidad = producto.unidad_medida || 'unidad';
@@ -262,8 +288,11 @@ function seleccionarProducto(productoId) {
             tipoIngreso = 'monto';
         }
 
-        if (cantidad > producto.stock_actual) {
-            mostrarNotificacion(`Stock insuficiente. Solo hay ${producto.stock_actual.toFixed(2)} ${unidad}`, 'error');
+        const cantidadEnCarrito = carritoVentas
+            .filter(item => item.producto_id === producto.id)
+            .reduce((total, item) => total + item.cantidad, 0);
+        if (cantidad + cantidadEnCarrito > stockActual) {
+            mostrarNotificacion(`Stock insuficiente. Disponible: ${(stockActual - cantidadEnCarrito).toFixed(2)} ${unidad}`, 'error');
             return;
         }
 
@@ -366,11 +395,23 @@ function setupFinalizarVenta() {
         }
         
         try {
-            // Verificar stock nuevamente
+            const productosActuales = await getProductos();
+            const cantidadesPorProducto = new Map();
             for (const item of carritoVentas) {
-                const producto = productos.find(p => p.id === item.producto_id);
-                if (!producto || (producto.stock_actual || 0) < item.cantidad) {
-                    mostrarNotificacion(`❌ Stock insuficiente para ${item.nombre}`, 'error');
+                const clave = String(item.producto_id);
+                cantidadesPorProducto.set(clave, (cantidadesPorProducto.get(clave) || 0) + item.cantidad);
+            }
+
+            for (const [productoId, cantidad] of cantidadesPorProducto) {
+                const producto = productosActuales.find(p => String(p.id) === productoId);
+                const stockActual = Number(producto?.stock_actual) || 0;
+                if (!producto || stockActual < cantidad) {
+                    mostrarNotificacion(
+                        producto
+                            ? `❌ Stock insuficiente para ${producto.nombre}. Disponible: ${stockActual.toFixed(2)} ${producto.unidad_medida || ''}`
+                            : '❌ Un producto del carrito ya no está disponible.',
+                        'error'
+                    );
                     return;
                 }
             }
@@ -406,7 +447,12 @@ function setupFinalizarVenta() {
             }
         } catch (error) {
             console.error('Error registrando venta:', error);
-            mostrarNotificacion('❌ Error al registrar la venta', 'error');
+            mostrarNotificacion(
+                error.message === 'Stock insuficiente para completar la venta'
+                    ? error.message
+                    : '❌ Error al registrar la venta',
+                'error'
+            );
         }
     });
 }

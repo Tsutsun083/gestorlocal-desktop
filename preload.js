@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // REPORTES
     getHistorialVentas: () => ipcRenderer.invoke('get-historial-ventas'),
     getTotalesReportes: () => ipcRenderer.invoke('get-totales-reportes'),
+    getVentasArchivadas: (paginacion) => ipcRenderer.invoke('get-ventas-archivadas', paginacion),
+    getDetallesVentaArchivada: (ventaId) => ipcRenderer.invoke('get-detalles-venta-archivada', ventaId),
     
     // Clientes
     getClientes: () => ipcRenderer.invoke('get-clientes'),
@@ -49,11 +51,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
    // Usuarios
     validarLogin: (datos) => ipcRenderer.invoke('validar-login', datos),
+   cambiarClaveObligatoria: (clave) => ipcRenderer.invoke('cambiar-clave-obligatoria', clave),
+   cerrarSesion: () => ipcRenderer.invoke('cerrar-sesion'),
     updateCredenciales: (datos) => ipcRenderer.invoke('update-credenciales', datos), 
     setUsuarioActual: (usuarioId) => ipcRenderer.invoke('set-usuario-actual', usuarioId),
 
     // Exportar PDF
     exportarTodasVentasPDF: () => ipcRenderer.invoke('exportar-todas-ventas-pdf'),
+    onAutoSalesExportError: (callback) => {
+        ipcRenderer.on('auto-sales-export-error', (event, message) => callback(message));
+    },
 
     //Config
     updateConfig: (datos) => ipcRenderer.invoke('update-config', datos),
@@ -61,7 +68,5 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
     restaurarBackup: (ruta) => ipcRenderer.invoke('restaurar-backup', ruta),
     eliminarBackup: (ruta) => ipcRenderer.invoke('eliminar-backup', ruta),
-    updateConfig: (datos) => ipcRenderer.invoke('update-config', datos),
-    realizarBackup: () => ipcRenderer.invoke('realizar-backup'),
     getVersions: () => ipcRenderer.invoke('get-versions'),
 });

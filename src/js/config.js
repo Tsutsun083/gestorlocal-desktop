@@ -11,6 +11,15 @@ export async function loadConfig() {
     // Validar si es admin para mostrar la sección de seguridad
     const rolActual = localStorage.getItem('rol') || 'usuario'; 
     const esAdmin = rolActual === 'admin';
+    if (!esAdmin) {
+        content.innerHTML = `
+            <h2>⚙️ Configuración del Sistema</h2>
+            <p>La configuración está disponible únicamente para el administrador.</p>
+            <button class="btn btn-secondary" id="btn-cerrar-sesion">Cerrar Sesión</button>
+        `;
+        document.getElementById('btn-cerrar-sesion').addEventListener('click', cerrarSesion);
+        return;
+    }
 
     // Obtener datos actuales
     const config = await getConfiguracion();
@@ -178,15 +187,23 @@ export async function loadConfig() {
     // Evento Cerrar Sesión
     const btnCerrar = document.getElementById('btn-cerrar-sesion');
     if (btnCerrar) {
-        btnCerrar.addEventListener('click', () => {
+        btnCerrar.addEventListener('click', async () => {
             const confirmar = confirm("¿Estáis seguro que queréis cerrar la sesión?");
-            if (confirmar) {
-                localStorage.removeItem('rol');
-                window.location.reload();
-            }
+            if (confirmar) await cerrarSesion();
         });
         btnCerrar.addEventListener('mouseenter', () => btnCerrar.style.transform = 'scale(1.05)');
         btnCerrar.addEventListener('mouseleave', () => btnCerrar.style.transform = 'scale(1)');
+    }
+}
+
+async function cerrarSesion() {
+    try {
+        await window.electronAPI.cerrarSesion();
+        localStorage.removeItem('rol');
+        window.location.reload();
+    } catch (error) {
+        console.error('Error cerrando sesión:', error);
+        mostrarNotificacion('No se pudo cerrar la sesión.', 'error');
     }
 }
 
@@ -203,6 +220,10 @@ async function guardarCredenciales(rol) {
 
     if (!nuevoUsuario || !nuevaClave) {
         mostrarNotificacion('¡Vergación! Tenéis que llenar usuario y clave pa\' poder guardar.', 'warning');
+        return;
+    }
+    if (nuevaClave.length < 8) {
+        mostrarNotificacion('La contraseña debe tener al menos 8 caracteres.', 'warning');
         return;
     }
 

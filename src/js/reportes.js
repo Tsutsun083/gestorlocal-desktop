@@ -1,7 +1,14 @@
 // reportes.js - Módulo de estadísticas e historial
 import { configuracion } from './state.js';
-import { getHistorialVentas, getTotalesReportes } from './database.js';
+import {
+    getHistorialVentas,
+    getTotalesReportes,
+    getVentasArchivadas,
+    getDetallesVentaArchivada
+} from './database.js';
 import { mostrarNotificacion } from './ui.js'; 
+
+const LIMITE_VENTAS_ARCHIVADAS = 50;
 
 export async function loadReportes() {
     const content = document.getElementById('page-content');
@@ -53,12 +60,41 @@ export async function loadReportes() {
                     </tbody>
                 </table>
             </div>
+
+            <div class="table-container" style="background: white; border-radius: 12px; padding: 20px; margin-top: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <h3>Ventas archivadas</h3>
+                    <button class="btn btn-secondary" id="btn-ventas-archivadas" aria-expanded="false">
+                        Consultar archivo de auditoría
+                    </button>
+                </div>
+                <div id="archivo-ventas-contenido" hidden>
+                    <p id="archivo-ventas-paginacion" aria-live="polite"></p>
+                    <table class="productos-table">
+                        <thead>
+                            <tr>
+                                <th>Fecha</th>
+                                <th>Cliente</th>
+                                <th>Método</th>
+                                <th>Total Bs.</th>
+                                <th>Detalle</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lista-ventas-archivadas"></tbody>
+                    </table>
+                    <div style="display: flex; justify-content: space-between; margin-top: 12px;">
+                        <button class="btn btn-secondary" id="btn-archivo-anterior">Anterior</button>
+                        <button class="btn btn-secondary" id="btn-archivo-siguiente">Siguiente</button>
+                    </div>
+                </div>
+            </div>
         </div>
     `;
 
     // 2. Ejecutamos la carga de datos
     actualizarCifrasReporte();
     renderizarTablaHistorial();
+    configurarArchivoVentas();
 
     // 3. AQUÍ ES DONDE VA LA LÓGICA DEL BOTÓN (Después de que existe en el HTML)
     const btnExportar = document.getElementById('btn-exportar-pdf');
@@ -90,6 +126,113 @@ export async function loadReportes() {
             }
         });
     }
+}
+
+function configurarArchivoVentas() {
+    const boton = document.getElementById('btn-ventas-archivadas');
+    const contenido = document.getElementById('archivo-ventas-contenido');
+    const anterior = document.getElementById('btn-archivo-anterior');
+    const siguiente = document.getElementById('btn-archivo-siguiente');
+    const cuerpo = document.getElementById('lista-ventas-archivadas');
+    if (!boton || !contenido || !anterior || !siguiente || !cuerpo) return;
+
+    let desplazamiento = 0;
+    let cargado = false;
+    boton.addEventListener('click', async () => {
+        const expandido = boton.getAttribute('aria-expanded') === 'true';
+        boton.setAttribute('aria-expanded', String(!expandido));
+        contenido.hidden = expandido;
+        if (!expandido && !cargado) {
+            cargado = await cargarPaginaArchivo(0);
+        }
+    });
+    anterior.addEventListener('click', async () => {
+        desplazamiento = Math.max(0, desplazamiento - LIMITE_VENTAS_ARCHIVADAS);
+        cargado = await cargarPaginaArchivo(desplazamiento);
+    });
+    siguiente.addEventListener('click', async () => {
+        desplazamiento += LIMITE_VENTAS_ARCHIVADAS;
+        cargado = await cargarPaginaArchivo(desplazamiento);
+    });
+    cuerpo.addEventListener('click', async (evento) => {
+        const botonDetalle = evento.target.closest('[data-venta-archivada]');
+        if (!botonDetalle) return;
+        const fila = botonDetalle.closest('tr');
+        const filaExistente = fila.nextElementSibling;
+        if (filaExistente?.classList.contains('detalle-venta-archivada')) {
+            filaExistente.remove();
+            return;
+        }
+        botonDetalle.disabled = true;
+        try {
+            const detalles = await getDetallesVentaArchivada(Number(botonDetalle.dataset.ventaArchivada));
+            if (!fila.isConnected) return;
+            const filaDetalle = document.createElement('tr');
+            filaDetalle.className = 'detalle-venta-archivada';
+            const celda = document.createElement('td');
+            celda.colSpan = 5;
+            celda.innerHTML = detalles.length
+                ? `<ul style="margin: 0; padding-left: 20px;">${detalles.map(detalle =>
+                    `<li>${escaparHTML(detalle.producto_nombre || `Producto #${detalle.producto_id || 'eliminado'}`)} — ` +
+                    `${Number(detalle.cantidad).toLocaleString('es-VE')} × ${Number(detalle.precio_unitario).toFixed(2)} Bs.</li>`
+                ).join('')}</ul>`
+                : 'Esta venta no tiene detalles archivados.';
+            filaDetalle.appendChild(celda);
+            fila.after(filaDetalle);
+        } catch (error) {
+            console.error('Error consultando detalle archivado:', error);
+            mostrarNotificacion('No se pudo cargar el detalle de la venta archivada.', 'error');
+        } finally {
+            botonDetalle.disabled = false;
+        }
+    });
+
+    async function cargarPaginaArchivo(nuevoDesplazamiento) {
+        cuerpo.innerHTML = '<tr><td colspan="5" style="text-align:center;">Cargando archivo...</td></tr>';
+        try {
+            const resultado = await getVentasArchivadas({
+                limite: LIMITE_VENTAS_ARCHIVADAS,
+                desplazamiento: nuevoDesplazamiento
+            });
+            if (!cuerpo.isConnected) return false;
+            desplazamiento = nuevoDesplazamiento;
+            if (resultado.ventas.length === 0) {
+                cuerpo.innerHTML = '<tr><td colspan="5" style="text-align:center;">No hay ventas archivadas.</td></tr>';
+            } else {
+                cuerpo.innerHTML = resultado.ventas.map(venta => `
+                    <tr>
+                        <td>${escaparHTML(new Date(venta.fecha).toLocaleString())}</td>
+                        <td>${escaparHTML(venta.cliente_nombre || 'Consumidor Final')}</td>
+                        <td>${escaparHTML(venta.metodo_pago || 'N/A')}</td>
+                        <td>${Number(venta.total || 0).toFixed(2)} Bs.</td>
+                        <td><button class="btn btn-secondary" data-venta-archivada="${Number(venta.id)}">Ver detalle</button></td>
+                    </tr>
+                `).join('');
+            }
+            document.getElementById('archivo-ventas-paginacion').textContent =
+                resultado.total === 0 ? 'Sin registros' :
+                    `Mostrando ${nuevoDesplazamiento + 1}-${Math.min(nuevoDesplazamiento + LIMITE_VENTAS_ARCHIVADAS, resultado.total)} de ${resultado.total}`;
+            anterior.disabled = nuevoDesplazamiento === 0;
+            siguiente.disabled = nuevoDesplazamiento + LIMITE_VENTAS_ARCHIVADAS >= resultado.total;
+            return true;
+        } catch (error) {
+            console.error('Error consultando ventas archivadas:', error);
+            if (cuerpo.isConnected) {
+                cuerpo.innerHTML = '<tr><td colspan="5" style="text-align:center;">No se pudo cargar el archivo.</td></tr>';
+            }
+            return false;
+        }
+    }
+}
+
+function escaparHTML(valor) {
+    return String(valor).replace(/[&<>"']/g, caracter => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    })[caracter]);
 }
 
 async function actualizarCifrasReporte() {

@@ -556,3 +556,61 @@ body {
     color: #e2e8f0 !important;
     border-color: #475569 !important;
 }
+
+.trial-lock-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 99999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
+.trial-lock-overlay[hidden] {
+    display: none;
+}
+
+.trial-lock-card {
+    width: min(100%, 560px);
+    padding: 32px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 16px;
+    background: #fff;
+    color: #1e293b;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
+    text-align: center;
+}
+
+.trial-lock-icon {
+    margin-bottom: 12px;
+    font-size: 40px;
+}
+
+.trial-lock-card h2 {
+    margin: 0 0 12px;
+}
+
+.trial-lock-card p {
+    line-height: 1.6;
+}
+
+.trial-lock-reference code {
+    overflow-wrap: anywhere;
+}
+
+.trial-activation-hook {
+    margin-top: 24px;
+    padding: 16px;
+    border: 1px dashed #94a3b8;
+    border-radius: 10px;
+    background: #f8fafc;
+    text-align: left;
+}
+
+.trial-activation-hook p {
+    margin-bottom: 0;
+}

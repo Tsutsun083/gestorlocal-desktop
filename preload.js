@@ -69,4 +69,5 @@ contextBridge.exposeInMainWorld('electronAPI', {
     restaurarBackup: (ruta) => ipcRenderer.invoke('restaurar-backup', ruta),
     eliminarBackup: (ruta) => ipcRenderer.invoke('eliminar-backup', ruta),
     getVersions: () => ipcRenderer.invoke('get-versions'),
+    getTrialStatus: () => ipcRenderer.invoke('get-trial-status'),
 });

@@ -1,7 +1,7 @@
 // config.js - Módulo de configuración (UNIFICADO)
 
 import { configuracion, setConfiguracion } from './state.js';
-import { getConfiguracion, updateTasaBCV, updateConfig, getVersions } from './database.js';
+import { getConfiguracion, updateTasaBCV, updateConfig, getVersions, getTrialStatus } from './database.js';
 import { mostrarNotificacion } from './ui.js';
 
 export async function loadConfig() {
@@ -34,9 +34,25 @@ export async function loadConfig() {
     const backups = await obtenerListaBackups();
 
     const versions = await getVersions();
+    const trial = await getTrialStatus();
+    const trialLabels = {
+        active: 'Activa',
+        expired: 'Vencida',
+        tampered: 'Integridad no válida',
+        unlocked: 'Licencia activada'
+    };
+    const trialExpiry = trial.venceEn ? new Date(trial.venceEn).toLocaleString() : 'No disponible';
 
     let html = `
         <h2>⚙️ Configuración del Sistema</h2>
+
+        <div class="config-section" style="border-left: 5px solid #2563eb;">
+            <h3>Período de prueba</h3>
+            <p><strong>Estado:</strong> ${escapeHtml(trialLabels[trial.estado] || trial.estado)}</p>
+            <p><strong>Días restantes:</strong> ${Number(trial.diasRestantes) || 0}</p>
+            <p><strong>Vence:</strong> ${escapeHtml(trialExpiry)}</p>
+            <p><strong>Identificador de instalación:</strong> <code>${escapeHtml(trial.machineId || 'No disponible')}</code></p>
+        </div>
         
         <div class="config-section">
             <h3>🏪 Datos del Negocio</h3>

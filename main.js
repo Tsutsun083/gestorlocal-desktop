@@ -1,8 +1,9 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage } = require('electron');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
 const crypto = require('crypto');
+const { createTrialManager, deriveMachineId } = require('./src/main/trialManager');
 
 let mainWindow;
 let db;
@@ -12,6 +13,9 @@ let dbReject;
 let sesionActiva = null;
 let cierreAppEnProgreso = false;
 let exportacionVentasEnCurso = false;
+let trialManager = null;
+let trialCheckTimer = null;
+let inicioAppCompletado = false;
 
 dbReadyPromise = new Promise((resolve, reject) => {
   dbResolve = resolve;
@@ -42,6 +46,9 @@ function registrarIPC(channel, roles, handler, permitirCambioClave = false) {
   ipcMain.handle(channel, async (event, ...args) => {
     if (!sesionActiva || event.sender.id !== sesionActiva.webContentsId) {
       throw new Error('Se requiere una sesión activa para realizar esta operación.');
+    }
+    if (!trialManager || !trialManager.isAccessAllowed()) {
+      throw new Error('El período de prueba terminó o su integridad no pudo validarse. Compra la versión completa para continuar.');
     }
     if (sesionActiva.debeCambiarClave && !permitirCambioClave) {
       throw new Error('Debes cambiar tu contraseña antes de continuar.');
@@ -1592,6 +1599,11 @@ ipcMain.on('close-window', (event) => {
   if (event.sender === mainWindow?.webContents) mainWindow.close();
 });
 
+registrarIPCPublico('get-trial-status', () => {
+  if (!trialManager) throw new Error('El estado del período de prueba todavía no está disponible.');
+  return trialManager.getStatus();
+});
+
 // ============================================
 // INICIO DE LA APLICACIÓN
 // ============================================
@@ -1599,14 +1611,34 @@ app.commandLine.appendSwitch('enable-features', 'NativeNotifications');
 app.commandLine.appendSwitch('disable-features', 'NetworkService');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 
-app.whenReady().then(() => {
-  createMainWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
-  });
+app.whenReady().then(async () => {
+  try {
+    const userDataPath = app.getPath('userData');
+    const machineId = deriveMachineId(userDataPath);
+    trialManager = createTrialManager({
+      userDataPath,
+      machineId,
+      safeStorage
+    });
+    await trialManager.initialize();
+    trialCheckTimer = setInterval(() => {
+      trialManager.check().catch((error) => console.error('Error verificando el período de prueba:', error));
+    }, 30 * 1000);
+    trialCheckTimer.unref();
+    createMainWindow();
+    inicioAppCompletado = true;
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+    });
+  } catch (error) {
+    console.error('No se pudo inicializar el período de prueba:', error);
+    dialog.showErrorBox('No se pudo iniciar GestorLocal', 'No fue posible verificar el estado local de la prueba. Revisa los permisos de la carpeta de usuario y vuelve a intentarlo.');
+    app.quit();
+  }
 });
 
 app.on('before-quit', (event) => {
+  if (!inicioAppCompletado) return;
   if (cierreAppEnProgreso) return;
   event.preventDefault();
   realizarBackup()

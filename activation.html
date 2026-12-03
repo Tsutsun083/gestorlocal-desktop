@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Activar GestorLocal</title>
+    <link rel="stylesheet" href="src/css/main.css">
+    <style>
+        .activation-page {
+            display: grid;
+            min-height: calc(100vh - 48px);
+            place-items: center;
+            padding: 28px;
+            background: var(--bg-color, #f8fafc);
+            color: var(--text-color, #1e293b);
+        }
+        .activation-card {
+            width: min(100%, 560px);
+            padding: 30px;
+            border: 1px solid var(--border-color, #e2e8f0);
+            border-radius: 16px;
+            background: var(--surface-color, #fff);
+            box-shadow: 0 16px 48px rgba(15, 23, 42, .12);
+        }
+        .activation-card h1 { margin-top: 0; }
+        .activation-hwid {
+            display: block;
+            overflow-wrap: anywhere;
+            margin: 8px 0 20px;
+            padding: 12px;
+            border-radius: 8px;
+            background: var(--bg-color, #f8fafc);
+            user-select: text;
+        }
+        .activation-options {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin: 18px 0;
+        }
+        .activation-option[aria-pressed="true"] {
+            outline: 2px solid var(--color-primario, #2563eb);
+            border-color: var(--color-primario, #2563eb);
+        }
+        .activation-message {
+            min-height: 24px;
+            color: #b91c1c;
+        }
+        .activation-message.is-success { color: #047857; }
+        @media (max-width: 560px) {
+            .activation-options { grid-template-columns: 1fr; }
+            .activation-card { padding: 22px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="title-bar">
+        <div class="window-controls">
+            <button class="min-btn" type="button" onclick="window.electronAPI.minimizeWindow()" aria-label="Minimizar">−</button>
+            <button class="max-btn" type="button" onclick="window.electronAPI.maximizeWindow()" aria-label="Maximizar">□</button>
+            <button class="close-btn" type="button" onclick="window.electronAPI.closeWindow()" aria-label="Cerrar">×</button>
+        </div>
+        <div class="title">GestorLocal Desktop</div>
+    </div>
+    <main class="activation-page">
+        <section class="activation-card" aria-labelledby="activation-title">
+            <h1 id="activation-title">Activar GestorLocal</h1>
+            <p>Este código se calcula únicamente con el UUID del sistema. Envíalo al vendedor para generar una licencia vinculada a este equipo.</p>
+            <strong>Código de equipo para enviar al vendedor</strong>
+            <code class="activation-hwid" id="activation-hwid">Consultando...</code>
+            <button class="btn btn-secondary" id="copy-hwid" type="button">Copiar código de equipo</button>
+            <div class="activation-options" role="group" aria-label="Tipo de licencia">
+                <button class="btn btn-secondary activation-option" id="choose-trial" type="button" aria-pressed="true">
+                    Prueba de 14 días
+                </button>
+                <button class="btn btn-secondary activation-option" id="choose-full" type="button" aria-pressed="false">
+                    Licencia completa
+                </button>
+            </div>
+            <p id="activation-description">La prueba vence 14 días después de emitir el token; genéralo al momento de activarla.</p>
+            <form id="activation-form">
+                <label for="activation-key">Pega aquí el token que te envió el vendedor</label>
+                <input id="activation-key" class="form-control" type="text" maxlength="4096"
+                       autocomplete="off" autocapitalize="off" spellcheck="false" required>
+                <button class="btn btn-primary" id="activate-license" type="submit" style="width:100%;margin-top:16px;">
+                    Activar y continuar
+                </button>
+            </form>
+            <p class="activation-message" id="activation-message" role="alert" aria-live="polite"></p>
+        </section>
+    </main>
+    <script type="module" src="src/js/activation.js"></script>
+</body>
+</html>

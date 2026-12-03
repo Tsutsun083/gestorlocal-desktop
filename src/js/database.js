@@ -30,8 +30,8 @@ export async function getVersions() {
     return await window.electronAPI.getVersions();
 }
 
-export async function getTrialStatus() {
-    return await window.electronAPI.getTrialStatus();
+export async function getLicenseStatus() {
+    return await window.electronAPI.getLicenseStatus();
 }
 
 // ============================================

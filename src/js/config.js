@@ -1,7 +1,7 @@
 // config.js - Módulo de configuración (UNIFICADO)
 
 import { configuracion, setConfiguracion } from './state.js';
-import { getConfiguracion, updateTasaBCV, updateConfig, getVersions, getTrialStatus } from './database.js';
+import { getConfiguracion, updateTasaBCV, updateConfig, getVersions, getLicenseStatus } from './database.js';
 import { mostrarNotificacion } from './ui.js';
 
 export async function loadConfig() {
@@ -46,21 +46,33 @@ export async function loadConfig() {
     const colorPrimario = config.color_primario || '#2563eb';
     const backups = await obtenerListaBackups();
     const versions = await getVersions();
-    const trial = await getTrialStatus();
-    const trialLabels = {
-        active: 'Activa',
-        expired: 'Vencida',
-        tampered: 'Integridad no válida',
-        unlocked: 'Licencia activada'
+    let licencia;
+    try {
+        licencia = await getLicenseStatus();
+    } catch (error) {
+        console.error('No se pudo consultar el estado de la licencia:', error);
+        licencia = { estado: 'unknown', diasRestantes: 0, venceEn: null };
+    }
+    const licenciaLabels = {
+        prueba_activa: 'Prueba activa',
+        prueba_vencida: 'Prueba vencida',
+        completa: 'Licencia completa',
+        sin_licencia: 'Pendiente de activación',
+        licencia_invalida: 'Licencia no válida',
+        hwid_error: 'HWID no disponible',
+        unknown: 'No disponible'
     };
-    const trialStatusClass = {
-        active: 'active',
-        expired: 'expired',
-        tampered: 'tampered',
-        unlocked: 'unlocked'
-    }[trial.estado] || 'unknown';
-    const trialExpiry = trial.venceEn ? new Date(trial.venceEn).toLocaleString() : 'No disponible';
-    const machineId = trial.machineId || '';
+    const licenciaStatusClass = {
+        prueba_activa: 'active',
+        prueba_vencida: 'expired',
+        completa: 'full'
+    }[licencia.estado] || 'unknown';
+    const diasRestantes = licencia.estado === 'completa'
+        ? 'Sin límite'
+        : Number(licencia.diasRestantes) || 0;
+    const vencimiento = licencia.estado === 'completa'
+        ? 'Sin vencimiento'
+        : licencia.venceEn ? new Date(licencia.venceEn).toLocaleString() : 'No disponible';
 
     content.innerHTML = `
         <div class="config-page">
@@ -136,29 +148,19 @@ export async function loadConfig() {
                 <header class="config-card-header">
                     <span class="config-card-icon config-trial-icon" aria-hidden="true"><i class="fas fa-hourglass-half"></i></span>
                     <div>
-                        <h3 id="config-trial-title">Período de Prueba</h3>
-                        <p>Estado de activación de esta instalación.</p>
+                        <h3 id="config-trial-title">Licencia y período de prueba</h3>
+                        <p>La prueba dura 14 días desde la activación; la licencia completa no vence.</p>
                     </div>
-                    <span class="config-trial-status status-${trialStatusClass}">${escapeHtml(trialLabels[trial.estado] || trial.estado || 'No disponible')}</span>
+                    <span class="config-trial-status status-${licenciaStatusClass}">${escapeHtml(licenciaLabels[licencia.estado] || licencia.estado || 'No disponible')}</span>
                 </header>
                 <dl class="config-trial-details">
                     <div>
                         <dt>Días restantes</dt>
-                        <dd>${Number(trial.diasRestantes) || 0}</dd>
+                        <dd>${escapeHtml(String(diasRestantes))}</dd>
                     </div>
                     <div>
                         <dt>Fecha y hora de vencimiento</dt>
-                        <dd>${escapeHtml(trialExpiry)}</dd>
-                    </div>
-                    <div class="config-machine-id">
-                        <dt>Identificador de instalación</dt>
-                        <dd>
-                            <code>${escapeHtml(machineId || 'No disponible')}</code>
-                            <button type="button" class="btn btn-secondary btn-copy-id" id="btn-copiar-machine-id"
-                                    data-machine-id="${escapeHtml(machineId)}" ${machineId ? '' : 'disabled'}>
-                                <i class="fas fa-copy" aria-hidden="true"></i> Copiar ID
-                            </button>
-                        </dd>
+                        <dd>${escapeHtml(vencimiento)}</dd>
                     </div>
                 </dl>
             </section>
@@ -279,10 +281,6 @@ export async function loadConfig() {
         colorValue.textContent = colorInput.value.toUpperCase();
     });
 
-    document.getElementById('btn-copiar-machine-id').addEventListener('click', event => {
-        copiarIdentificador(event.currentTarget.dataset.machineId);
-    });
-
     document.querySelectorAll('.btn-restaurar').forEach(btn => {
         btn.addEventListener('click', () => restaurarBackup(btn.dataset.path));
     });
@@ -300,38 +298,6 @@ export async function loadConfig() {
         const confirmar = confirm('¿Estáis seguro que queréis cerrar la sesión?');
         if (confirmar) await cerrarSesion();
     });
-}
-
-async function copiarIdentificador(machineId) {
-    if (!machineId) {
-        mostrarNotificacion('No hay un identificador disponible para copiar.', 'error');
-        return;
-    }
-
-    try {
-        if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(machineId);
-        } else {
-            const campoTemporal = document.createElement('textarea');
-            campoTemporal.value = machineId;
-            campoTemporal.setAttribute('readonly', '');
-            campoTemporal.style.position = 'fixed';
-            campoTemporal.style.opacity = '0';
-            document.body.appendChild(campoTemporal);
-            let copiado;
-            try {
-                campoTemporal.select();
-                copiado = document.execCommand('copy');
-            } finally {
-                campoTemporal.remove();
-            }
-            if (!copiado) throw new Error('El navegador no pudo copiar el identificador.');
-        }
-        mostrarNotificacion('Identificador copiado al portapapeles.');
-    } catch (error) {
-        console.error('Error copiando el identificador de instalación:', error);
-        mostrarNotificacion('No se pudo copiar el identificador.', 'error');
-    }
 }
 
 async function cerrarSesion() {

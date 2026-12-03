@@ -1,9 +1,16 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
 const crypto = require('crypto');
-const { createTrialManager, deriveMachineId } = require('./src/main/trialManager');
+const { execFile } = require('child_process');
+const { TRIAL_DURATION_MS, calcularEstadoPrueba } = require('./src/main/trialManager');
+const {
+  crearHuellaEquipo,
+  verificarLicenciaFirmada
+} = require('./src/main/licenseManager');
+
+const TIPOS_LICENCIA = new Set(['trial', 'full']);
 
 let mainWindow;
 let db;
@@ -13,9 +20,13 @@ let dbReject;
 let sesionActiva = null;
 let cierreAppEnProgreso = false;
 let exportacionVentasEnCurso = false;
-let trialManager = null;
-let trialCheckTimer = null;
 let inicioAppCompletado = false;
+let hwidPromise = null;
+let licenciaActiva = null;
+let monitorLicencia = null;
+let redireccionActivacionEnCurso = false;
+let mostrandoActivacion = false;
+let activacionLicenciaEnCurso = false;
 
 dbReadyPromise = new Promise((resolve, reject) => {
   dbResolve = resolve;
@@ -44,11 +55,11 @@ function verificarClave(clave, hashGuardado, salt) {
 
 function registrarIPC(channel, roles, handler, permitirCambioClave = false) {
   ipcMain.handle(channel, async (event, ...args) => {
+    if (!comprobarAccesoLicenciado()) {
+      throw new Error('Activa una licencia válida para continuar.');
+    }
     if (!sesionActiva || event.sender.id !== sesionActiva.webContentsId) {
       throw new Error('Se requiere una sesión activa para realizar esta operación.');
-    }
-    if (!trialManager || !trialManager.isAccessAllowed()) {
-      throw new Error('El período de prueba terminó o su integridad no pudo validarse. Compra la versión completa para continuar.');
     }
     if (sesionActiva.debeCambiarClave && !permitirCambioClave) {
       throw new Error('Debes cambiar tu contraseña antes de continuar.');
@@ -67,6 +78,266 @@ function registrarIPCPublico(channel, handler) {
     }
     return handler(event, ...args);
   });
+}
+
+function obtenerUuidConPowerShell() {
+  return new Promise((resolve, reject) => {
+    const script = [
+      "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false",
+      "$ErrorActionPreference = 'Stop'",
+      "$systemUuid = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction Stop | Select-Object -First 1 -ExpandProperty UUID",
+      "[PSCustomObject]@{ SystemUuid = $systemUuid } | ConvertTo-Json -Compress"
+    ].join('; ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          reject(new Error('No se pudo consultar el identificador del equipo con PowerShell CIM.'));
+          return;
+        }
+
+        let identificadores;
+        try {
+          identificadores = JSON.parse(String(stdout || '').replace(/^\uFEFF/, '').trim());
+        } catch (parseError) {
+          reject(new Error('PowerShell CIM devolvió una respuesta inválida al consultar el identificador.'));
+          return;
+        }
+
+        resolve(identificadores?.SystemUuid);
+      }
+    );
+  });
+}
+
+function obtenerUuidConWmic() {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'wmic',
+      ['csproduct', 'get', 'uuid'],
+      { windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error) {
+          reject(new Error('No se pudo consultar el UUID del sistema con WMIC.'));
+          return;
+        }
+
+        const uuidSistema = String(stdout || '')
+          .split(/\r?\n/)
+          .map(line => line.trim())
+          .find(line => line && !/^uuid$/i.test(line));
+        if (!uuidSistema) {
+          reject(new Error('WMIC no devolvió el UUID del sistema.'));
+          return;
+        }
+        resolve(uuidSistema);
+      }
+    );
+  });
+}
+
+async function obtenerHwidDesdeHardware() {
+  let errorPowerShell;
+  try {
+    const uuidSistema = await obtenerUuidConPowerShell();
+    const hwid = crearHuellaEquipo({ uuidSistema });
+    if (hwid) return hwid;
+    errorPowerShell = new Error('PowerShell CIM no devolvió un UUID válido.');
+  } catch (error) {
+    errorPowerShell = error;
+  }
+
+  try {
+    const uuidSistema = await obtenerUuidConWmic();
+    const hwid = crearHuellaEquipo({ uuidSistema });
+    if (hwid) return hwid;
+    throw new Error('WMIC devolvió un UUID genérico o no válido.');
+  } catch (errorWmic) {
+    throw new Error(
+      `No se pudo obtener un UUID válido del sistema. PowerShell: ${errorPowerShell.message} WMIC: ${errorWmic.message}`
+    );
+  }
+}
+
+function obtenerHwid() {
+  if (!hwidPromise) {
+    if (process.platform !== 'win32') {
+      return Promise.reject(new Error('La activación por identificadores de hardware está disponible únicamente en Windows.'));
+    }
+    hwidPromise = obtenerHwidDesdeHardware().catch(error => {
+      hwidPromise = null;
+      throw error;
+    });
+  }
+  return hwidPromise;
+}
+
+async function obtenerEstadoLicencia() {
+  await dbReadyPromise;
+  let hwid;
+  try {
+    hwid = await obtenerHwid();
+  } catch (error) {
+    licenciaActiva = null;
+    return {
+      estado: 'hwid_error',
+      hwid: null,
+      trialAvailable: false,
+      error: error.message
+    };
+  }
+
+  const licencia = await consultar(
+    'SELECT clave, tipo, hwid, activada_en FROM licencia_app WHERE id = 1'
+  );
+  const trialYaUsado = licencia?.tipo === 'trial'
+    && licencia.hwid === hwid;
+
+  if (!licencia) {
+    licenciaActiva = null;
+    return { estado: 'sin_licencia', hwid, trialAvailable: true };
+  }
+
+  const validacion = verificarLicenciaFirmada(licencia.clave, hwid);
+  const payload = validacion.payload;
+  const licenciaDelEquipo = licencia.hwid === hwid
+    && payload?.hwid === hwid
+    && payload?.type === licencia.tipo;
+
+  if (!validacion.valid && validacion.reason === 'expired'
+      && licenciaDelEquipo && licencia.tipo === 'trial') {
+    const prueba = calcularEstadoPrueba(payload.issuedAt);
+    licenciaActiva = {
+      tipo: 'trial',
+      hwid,
+      activada_en: payload.issuedAt,
+      clave: licencia.clave
+    };
+    bloquearPorVencimiento();
+    return {
+      ...prueba,
+      estado: 'prueba_vencida',
+      tipo: 'trial',
+      hwid,
+      trialAvailable: false
+    };
+  }
+
+  if (!validacion.valid || !licenciaDelEquipo) {
+    licenciaActiva = null;
+    return {
+      estado: 'licencia_invalida',
+      hwid,
+      trialAvailable: !trialYaUsado
+    };
+  }
+
+  if (licencia.tipo === 'full') {
+    licenciaActiva = {
+      tipo: 'full',
+      hwid,
+      activada_en: payload.issuedAt,
+      clave: licencia.clave
+    };
+    return {
+      estado: 'completa',
+      tipo: 'full',
+      hwid,
+      diasRestantes: null,
+      venceEn: null,
+      trialAvailable: false
+    };
+  }
+
+  const activadaEn = payload.issuedAt;
+  if (!Number.isSafeInteger(activadaEn) || activadaEn <= 0) {
+    licenciaActiva = null;
+    return {
+      estado: 'licencia_invalida',
+      hwid,
+      trialAvailable: false
+    };
+  }
+
+  let prueba;
+  try {
+    prueba = calcularEstadoPrueba(activadaEn);
+  } catch (error) {
+    licenciaActiva = null;
+    console.error('La fecha de activación de la prueba no es válida:', error);
+    return { estado: 'licencia_invalida', hwid, trialAvailable: false };
+  }
+  if (prueba.estado === 'expired') {
+    licenciaActiva = { ...licencia };
+    bloquearPorVencimiento();
+    return {
+      ...prueba,
+      estado: 'prueba_vencida',
+      tipo: 'trial',
+      hwid,
+      trialAvailable: false
+    };
+  }
+
+  licenciaActiva = {
+    tipo: 'trial',
+    hwid,
+    activada_en: activadaEn,
+    clave: licencia.clave
+  };
+  return {
+    ...prueba,
+    estado: 'prueba_activa',
+    tipo: 'trial',
+    hwid,
+    trialAvailable: false
+  };
+}
+
+function bloquearPorVencimiento() {
+  if (redireccionActivacionEnCurso) return;
+  redireccionActivacionEnCurso = true;
+  licenciaActiva = null;
+  if (monitorLicencia) {
+    clearInterval(monitorLicencia);
+    monitorLicencia = null;
+  }
+  sesionActiva = null;
+  if (db) db.run('DELETE FROM usuario_actual');
+  if (mainWindow && !mainWindow.isDestroyed() && !mostrandoActivacion) {
+    mostrandoActivacion = true;
+    mainWindow.loadFile('activation.html')
+      .catch(error => console.error('No se pudo mostrar la pantalla de activación:', error))
+      .finally(() => { redireccionActivacionEnCurso = false; });
+  } else {
+    redireccionActivacionEnCurso = false;
+  }
+}
+
+function comprobarAccesoLicenciado() {
+  if (!licenciaActiva) return false;
+  if (licenciaActiva.tipo === 'full') return true;
+
+  const vencimiento = Number(licenciaActiva.activada_en) + TRIAL_DURATION_MS;
+  if (Date.now() < vencimiento) return true;
+
+  bloquearPorVencimiento();
+  return false;
+}
+
+function iniciarMonitorLicencia() {
+  if (monitorLicencia) {
+    clearInterval(monitorLicencia);
+    monitorLicencia = null;
+  }
+  if (licenciaActiva?.tipo !== 'trial') return;
+  monitorLicencia = setInterval(() => {
+    if (licenciaActiva?.tipo === 'trial') comprobarAccesoLicenciado();
+  }, 5000);
+  monitorLicencia.unref();
 }
 // ============================================
 // BASE DE DATOS
@@ -516,6 +787,14 @@ function crearTablas() {
         }
       });
 
+      db.run(`CREATE TABLE IF NOT EXISTS licencia_app (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        clave TEXT NOT NULL,
+        tipo TEXT NOT NULL CHECK (tipo IN ('trial', 'full')),
+        hwid TEXT NOT NULL,
+        activada_en INTEGER NOT NULL
+      )`);
+
       // ==================================================
       // BÚSQUEDA AVANZADA FTS5
       // ==================================================
@@ -723,7 +1002,10 @@ function crearTablas() {
       // ==================================================
       // FINALIZAR CREACIÓN DE TABLAS
       // ==================================================
-      resolve();
+      db.get('SELECT 1 FROM usuario_actual LIMIT 1', (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
     });
   });
 }
@@ -744,7 +1026,7 @@ function crearIndices() {
 // ============================================
 // VENTANA PRINCIPAL
 // ============================================
-function createMainWindow() {
+function createMainWindow(estadoLicencia) {
   mainWindow = new BrowserWindow({
     title: 'GestorLocal Desktop',
     width: 1200,
@@ -763,13 +1045,20 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on('did-start-navigation', (event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame) {
+      mostrandoActivacion = url.toLowerCase().endsWith('activation.html');
+    }
     if (isMainFrame && mainWindow && sesionActiva?.webContentsId === mainWindow.webContents.id) {
       sesionActiva = null;
       if (db) db.run('DELETE FROM usuario_actual');
     }
   });
-  mainWindow.loadFile('index.html');
-  if (!db) initDatabase().catch(err => console.error('Error iniciando BD:', err));
+  const paginaInicial = ['completa', 'prueba_activa'].includes(estadoLicencia?.estado)
+    ? 'index.html'
+    : 'activation.html';
+  mostrandoActivacion = paginaInicial === 'activation.html';
+  mainWindow.loadFile(paginaInicial)
+    .catch(error => console.error(`Error cargando ${paginaInicial}:`, error));
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('closed', () => {
@@ -1599,9 +1888,100 @@ ipcMain.on('close-window', (event) => {
   if (event.sender === mainWindow?.webContents) mainWindow.close();
 });
 
-registrarIPCPublico('get-trial-status', () => {
-  if (!trialManager) throw new Error('El estado del período de prueba todavía no está disponible.');
-  return trialManager.getStatus();
+registrarIPCPublico('get-license-status', async () => {
+  const estado = await obtenerEstadoLicencia();
+  iniciarMonitorLicencia();
+  return estado;
+});
+
+registrarIPCPublico('activate-license', async (event, datos = {}) => {
+  await dbReadyPromise;
+  const { tipo } = datos;
+  const llave = typeof datos.llave === 'string' ? datos.llave.trim() : '';
+  if (!TIPOS_LICENCIA.has(tipo) || !llave || llave.length > 4096) {
+    return { success: false, message: 'Selecciona una modalidad e ingresa el token de licencia firmado.' };
+  }
+
+  let hwid;
+  try {
+    hwid = await obtenerHwid();
+  } catch (error) {
+    return { success: false, message: error.message };
+  }
+  const validacion = verificarLicenciaFirmada(llave, hwid);
+  if (!validacion.valid) {
+    const mensajes = {
+      expired: 'El token de prueba ya venció.',
+      wrong_hwid: 'El token de licencia pertenece a otro equipo.',
+      invalid_signature: 'La firma del token no es válida.',
+      invalid_expiration: 'El vencimiento del token no es válido.',
+      invalid_issued_at: 'La fecha de emisión del token no es válida.',
+      invalid_payload: 'El contenido del token no es válido.'
+    };
+    return {
+      success: false,
+      message: mensajes[validacion.reason] || 'El token de licencia no es válido.'
+    };
+  }
+  if (validacion.payload.type !== tipo) {
+    return { success: false, message: 'La modalidad seleccionada no coincide con el token.' };
+  }
+
+  if (activacionLicenciaEnCurso) {
+    return { success: false, message: 'Ya hay una activación en curso. Inténtalo de nuevo.' };
+  }
+  activacionLicenciaEnCurso = true;
+  try {
+    await ejecutar('BEGIN IMMEDIATE');
+    let activadaEn;
+    try {
+      const licenciaAnterior = await consultar(
+        'SELECT clave, tipo, hwid, activada_en FROM licencia_app WHERE id = 1'
+      );
+      const pruebaYaIniciada = licenciaAnterior?.tipo === 'trial'
+        && licenciaAnterior.hwid === hwid;
+      if (tipo === 'trial' && pruebaYaIniciada) {
+        await ejecutar('ROLLBACK');
+        return { success: false, message: 'El período de prueba ya fue activado en este equipo.' };
+      }
+
+      const licenciaCompletaValidada = licenciaAnterior?.tipo === 'full'
+        ? verificarLicenciaFirmada(licenciaAnterior.clave, hwid)
+        : null;
+      const licenciaCompletaActiva = licenciaAnterior?.tipo === 'full'
+        && licenciaAnterior.hwid === hwid
+        && licenciaCompletaValidada?.valid
+        && licenciaCompletaValidada.payload.type === 'full';
+      if (tipo === 'trial' && licenciaCompletaActiva) {
+        await ejecutar('ROLLBACK');
+        return { success: false, message: 'Este equipo ya tiene una licencia completa activa.' };
+      }
+
+      activadaEn = validacion.payload.issuedAt;
+      await ejecutar(
+        `INSERT OR REPLACE INTO licencia_app (id, clave, tipo, hwid, activada_en)
+         VALUES (1, ?, ?, ?, ?)`,
+        [llave, validacion.payload.type, hwid, activadaEn]
+      );
+      await ejecutar('COMMIT');
+    } catch (error) {
+      await ejecutar('ROLLBACK');
+      throw error;
+    }
+
+    licenciaActiva = { tipo, hwid, activada_en: activadaEn, clave: llave };
+    iniciarMonitorLicencia();
+
+    return {
+      success: true,
+      estado: tipo === 'full' ? 'completa' : 'prueba_activa',
+      diasRestantes: tipo === 'trial'
+        ? calcularEstadoPrueba(activadaEn).diasRestantes
+        : null
+    };
+  } finally {
+    activacionLicenciaEnCurso = false;
+  }
 });
 
 // ============================================
@@ -1613,28 +1993,35 @@ app.commandLine.appendSwitch('disable-gpu-compositing');
 
 app.whenReady().then(async () => {
   try {
-    const userDataPath = app.getPath('userData');
-    const machineId = deriveMachineId(userDataPath);
-    trialManager = createTrialManager({
-      userDataPath,
-      machineId,
-      safeStorage
-    });
-    await trialManager.initialize();
-    trialCheckTimer = setInterval(() => {
-      trialManager.check().catch((error) => console.error('Error verificando el período de prueba:', error));
-    }, 30 * 1000);
-    trialCheckTimer.unref();
-    createMainWindow();
-    inicioAppCompletado = true;
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
-    });
+    await initDatabase();
   } catch (error) {
-    console.error('No se pudo inicializar el período de prueba:', error);
-    dialog.showErrorBox('No se pudo iniciar GestorLocal', 'No fue posible verificar el estado local de la prueba. Revisa los permisos de la carpeta de usuario y vuelve a intentarlo.');
+    console.error('No se pudo inicializar la base de datos:', error);
+    dialog.showErrorBox('No se pudo iniciar GestorLocal', 'No fue posible preparar la base de datos. Revisa los permisos y vuelve a intentarlo.');
     app.quit();
+    return;
   }
+
+  let estadoLicencia;
+  try {
+    estadoLicencia = await obtenerEstadoLicencia();
+  } catch (error) {
+    console.error('No se pudo comprobar la licencia guardada:', error);
+    estadoLicencia = { estado: 'licencia_invalida', error: error.message };
+  }
+
+  createMainWindow(estadoLicencia);
+  iniciarMonitorLicencia();
+  inicioAppCompletado = true;
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      obtenerEstadoLicencia()
+        .then(estado => createMainWindow(estado))
+        .catch(error => {
+          console.error('No se pudo comprobar la licencia al reabrir la ventana:', error);
+          createMainWindow({ estado: 'licencia_invalida' });
+        });
+    }
+  });
 });
 
 app.on('before-quit', (event) => {
@@ -1742,6 +2129,9 @@ registrarIPC('asignar-deuda', ['admin', 'vendedor'], async (event, data) => {
 // ============================================
 registrarIPCPublico('validar-login', async (event, { user, pass }) => {
   await dbReadyPromise;
+  if (!comprobarAccesoLicenciado()) {
+    throw new Error('Activa una licencia válida antes de iniciar sesión.');
+  }
   const row = await consultar(
     'SELECT id, username, rol, password, password_salt, debe_cambiar_clave FROM usuarios WHERE username = ?',
     [String(user || '').trim()]

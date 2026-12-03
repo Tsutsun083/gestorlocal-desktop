@@ -117,46 +117,6 @@ function mostrarModalCambioClaveObligatorio() {
     });
 }
 
-function actualizarOverlayPrueba(estado) {
-    const overlay = document.getElementById('trial-lock-overlay');
-    if (!overlay) return;
-
-    if (estado?.estado === 'active' || estado?.estado === 'unlocked') {
-        overlay.hidden = true;
-        return;
-    }
-
-    overlay.hidden = false;
-    const detalle = document.getElementById('trial-lock-message');
-    const machineId = document.getElementById('trial-lock-machine-id');
-    if (detalle) {
-        detalle.textContent = estado?.estado === 'tampered'
-            ? 'La prueba gratuita terminó o no se pudo validar la integridad del reloj y la licencia.'
-            : 'La prueba gratuita de 14 días ha terminado.';
-    }
-    if (machineId) machineId.textContent = estado?.machineId || 'No disponible';
-}
-
-async function consultarEstadoPrueba() {
-    try {
-        const estado = await window.electronAPI.getTrialStatus();
-        actualizarOverlayPrueba(estado);
-        return estado;
-    } catch (error) {
-        console.error('No se pudo consultar el período de prueba:', error);
-        actualizarOverlayPrueba({ estado: 'tampered' });
-        return null;
-    }
-}
-
-function iniciarVigilanciaPrueba() {
-    window.setInterval(consultarEstadoPrueba, 15000);
-    window.addEventListener('focus', consultarEstadoPrueba);
-    document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) consultarEstadoPrueba();
-    });
-}
-
 // ============================================
 // PANTALLA DE LOGIN
 // ============================================
@@ -327,10 +287,6 @@ document.addEventListener('DOMContentLoaded', async function() {
         console.warn('⚠️ electronAPI no disponible');
         return;
     }
-
-    iniciarVigilanciaPrueba();
-    const trialStatus = await consultarEstadoPrueba();
-    if (!trialStatus || !['active', 'unlocked'].includes(trialStatus.estado)) return;
 
     window.electronAPI.onAutoSalesExportError((message) => {
         mostrarNotificacion(`No se pudo generar/archivar el corte automático: ${message}`, 'error');

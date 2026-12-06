@@ -4,7 +4,15 @@ import { configuracion, setConfiguracion } from './state.js';
 import { getConfiguracion, updateTasaBCV, updateConfig, getVersions, getLicenseStatus } from './database.js';
 import { mostrarNotificacion } from './ui.js';
 
+const BACKUPS_POR_PAGINA = 5;
+const MAX_FOTO_NEGOCIO_BYTES = 4 * 1024 * 1024;
+const FOTO_NEGOCIO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+let fotoNegocioActual = '';
+let fotoNegocioPendiente;
+let solicitudLecturaFoto = 0;
+
 export async function loadConfig() {
+    solicitudLecturaFoto += 1;
     const content = document.getElementById('page-content');
     if (!content) return;
 
@@ -42,6 +50,8 @@ export async function loadConfig() {
     const nombreNegocio = config.nombre_negocio || 'Mi Negocio';
     const rif = config.rif || '';
     const pagoMovilInfo = config.pago_movil_info || '';
+    fotoNegocioActual = config.foto_negocio || '';
+    fotoNegocioPendiente = undefined;
     const tema = config.tema || 'claro';
     const colorPrimario = config.color_primario || '#2563eb';
     const backups = await obtenerListaBackups();
@@ -97,6 +107,23 @@ export async function loadConfig() {
                         <div class="form-group">
                             <label for="config-nombre">Nombre del negocio</label>
                             <input type="text" id="config-nombre" class="form-control" value="${escapeHtml(nombreNegocio)}">
+                        </div>
+                        <div class="form-group">
+                            <label for="config-foto-negocio">Foto del negocio</label>
+                            <div class="config-business-photo-field">
+                                <div class="config-business-photo-preview" aria-hidden="true">
+                                    <img id="config-foto-preview" alt="" hidden>
+                                    <i class="fas fa-store" id="config-foto-placeholder"></i>
+                                </div>
+                                <div class="config-business-photo-controls">
+                                    <input type="file" id="config-foto-negocio" class="form-control"
+                                           accept="image/jpeg,image/png,image/webp" aria-describedby="ayuda-foto-negocio">
+                                    <small class="config-help" id="ayuda-foto-negocio">JPG, PNG o WebP; máximo 4 MB.</small>
+                                    <button type="button" class="btn btn-secondary config-remove-photo" id="btn-quitar-foto-negocio">
+                                        Quitar foto
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                         <div class="form-group">
                             <label for="config-rif">RIF</label>
@@ -178,45 +205,7 @@ export async function loadConfig() {
                         <i class="fas fa-plus" aria-hidden="true"></i> Crear Backup Ahora
                     </button>
                 </header>
-                ${backups.length === 0 ? `
-                    <div class="config-empty-state">
-                        <i class="fas fa-box-open" aria-hidden="true"></i>
-                        <strong>No hay copias de seguridad</strong>
-                        <span>Cuando crees un backup, aparecerá aquí.</span>
-                    </div>
-                ` : `
-                    <div class="config-table-wrap">
-                        <table class="config-backup-table">
-                            <thead>
-                                <tr>
-                                    <th scope="col">Archivo</th>
-                                    <th scope="col">Fecha</th>
-                                    <th scope="col">Tamaño</th>
-                                    <th scope="col">Acciones</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${backups.map(backup => `
-                                    <tr>
-                                        <td class="config-backup-name" title="${escapeHtml(backup.nombre)}">${escapeHtml(backup.nombre)}</td>
-                                        <td>${escapeHtml(backup.fecha)}</td>
-                                        <td>${escapeHtml(backup.tamano)}</td>
-                                        <td>
-                                            <div class="config-backup-actions">
-                                                <button type="button" class="btn btn-secondary btn-restaurar" data-path="${escapeHtml(backup.ruta)}">
-                                                    <i class="fas fa-rotate-left" aria-hidden="true"></i> Restaurar
-                                                </button>
-                                                <button type="button" class="btn btn-danger-soft btn-eliminar-backup" data-path="${escapeHtml(backup.ruta)}">
-                                                    <i class="fas fa-trash-alt" aria-hidden="true"></i> Eliminar
-                                                </button>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                `).join('')}
-                            </tbody>
-                        </table>
-                    </div>
-                `}
+                <div id="backups-content" aria-live="polite"></div>
             </section>
 
             <section class="config-card config-security" aria-labelledby="config-security-title">
@@ -281,12 +270,100 @@ export async function loadConfig() {
         colorValue.textContent = colorInput.value.toUpperCase();
     });
 
-    document.querySelectorAll('.btn-restaurar').forEach(btn => {
-        btn.addEventListener('click', () => restaurarBackup(btn.dataset.path));
+    const photoInput = document.getElementById('config-foto-negocio');
+    const photoPreview = document.getElementById('config-foto-preview');
+    const photoPlaceholder = document.getElementById('config-foto-placeholder');
+    mostrarFotoNegocio(photoPreview, photoPlaceholder, fotoNegocioActual);
+    photoInput.addEventListener('change', () => cargarFotoNegocioSeleccionada(photoInput, photoPreview, photoPlaceholder));
+    document.getElementById('btn-quitar-foto-negocio').addEventListener('click', () => {
+        solicitudLecturaFoto += 1;
+        document.getElementById('btn-guardar-negocio').disabled = false;
+        fotoNegocioPendiente = '';
+        photoInput.value = '';
+        mostrarFotoNegocio(photoPreview, photoPlaceholder, '');
     });
-    document.querySelectorAll('.btn-eliminar-backup').forEach(btn => {
-        btn.addEventListener('click', () => eliminarBackup(btn.dataset.path));
+
+    const backupsContent = document.getElementById('backups-content');
+    let paginaBackups = 1;
+    const renderizarBackups = () => {
+        if (backups.length === 0) {
+            backupsContent.innerHTML = `
+                <div class="config-empty-state">
+                    <i class="fas fa-box-open" aria-hidden="true"></i>
+                    <strong>No hay copias de seguridad</strong>
+                    <span>Cuando crees un backup, aparecerá aquí.</span>
+                </div>
+            `;
+            return;
+        }
+
+        const totalPaginas = Math.ceil(backups.length / BACKUPS_POR_PAGINA);
+        paginaBackups = Math.min(Math.max(1, paginaBackups), totalPaginas);
+        const inicio = (paginaBackups - 1) * BACKUPS_POR_PAGINA;
+        const backupsPagina = backups.slice(inicio, inicio + BACKUPS_POR_PAGINA);
+        const desde = inicio + 1;
+        const hasta = inicio + backupsPagina.length;
+        backupsContent.innerHTML = `
+            <div class="config-table-wrap">
+                <table class="config-backup-table">
+                    <thead>
+                        <tr>
+                            <th scope="col">Archivo</th>
+                            <th scope="col">Fecha</th>
+                            <th scope="col">Tamaño</th>
+                            <th scope="col">Acciones</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${backupsPagina.map(backup => `
+                            <tr>
+                                <td class="config-backup-name" title="${escapeHtml(backup.nombre)}">${escapeHtml(backup.nombre)}</td>
+                                <td>${escapeHtml(backup.fecha)}</td>
+                                <td>${escapeHtml(backup.tamano)}</td>
+                                <td>
+                                    <div class="config-backup-actions">
+                                        <button type="button" class="btn btn-secondary btn-restaurar" data-path="${escapeHtml(backup.ruta)}">
+                                            <i class="fas fa-rotate-left" aria-hidden="true"></i> Restaurar
+                                        </button>
+                                        <button type="button" class="btn btn-danger-soft btn-eliminar-backup" data-path="${escapeHtml(backup.ruta)}">
+                                            <i class="fas fa-trash-alt" aria-hidden="true"></i> Eliminar
+                                        </button>
+                                    </div>
+                                </td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </div>
+            <nav class="config-backup-pagination" aria-label="Paginación de copias de seguridad">
+                <span class="config-backup-count">Mostrando ${desde}–${hasta} de ${backups.length} ${backups.length === 1 ? 'copia' : 'copias'}</span>
+                <div class="config-backup-pagination-controls">
+                    <button type="button" class="btn btn-secondary" data-backup-page="${paginaBackups - 1}"
+                            ${paginaBackups === 1 ? 'disabled' : ''} aria-label="Página anterior">
+                        <i class="fas fa-chevron-left" aria-hidden="true"></i> Anterior
+                    </button>
+                    <span aria-current="page">Página ${paginaBackups} de ${totalPaginas}</span>
+                    <button type="button" class="btn btn-secondary" data-backup-page="${paginaBackups + 1}"
+                            ${paginaBackups === totalPaginas ? 'disabled' : ''} aria-label="Página siguiente">
+                        Siguiente <i class="fas fa-chevron-right" aria-hidden="true"></i>
+                    </button>
+                </div>
+            </nav>
+        `;
+    };
+    backupsContent.addEventListener('click', event => {
+        const target = event.target instanceof Element ? event.target.closest('button') : null;
+        if (!target || !backupsContent.contains(target)) return;
+        if (target.hasAttribute('data-backup-page')) {
+            paginaBackups = Number(target.dataset.backupPage);
+            renderizarBackups();
+        } else if (target.classList.contains('btn-restaurar')) {
+            restaurarBackup(target.dataset.path);
+        } else if (target.classList.contains('btn-eliminar-backup')) {
+            eliminarBackup(target.dataset.path);
+        }
     });
+    renderizarBackups();
 
     // Eventos de Seguridad
     if (esAdmin) {
@@ -383,13 +460,122 @@ async function obtenerVersionApp() {
     return await window.electronAPI.getAppVersion() || '1.0.0';
 }
 
+function mostrarFotoNegocio(imagen, placeholder, foto) {
+    const esImagenValida = typeof foto === 'string'
+        && /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(foto);
+    if (esImagenValida) {
+        imagen.src = foto;
+        imagen.hidden = false;
+        placeholder.hidden = true;
+    } else {
+        imagen.removeAttribute('src');
+        imagen.hidden = true;
+        placeholder.hidden = false;
+    }
+}
+
+function cargarFotoNegocioSeleccionada(input, preview, placeholder) {
+    const solicitud = ++solicitudLecturaFoto;
+    const guardarButton = document.getElementById('btn-guardar-negocio');
+    guardarButton.disabled = false;
+    const archivo = input.files && input.files[0];
+    if (!archivo) return;
+    if (!FOTO_NEGOCIO_MIME_TYPES.includes(archivo.type) || archivo.size > MAX_FOTO_NEGOCIO_BYTES) {
+        input.value = '';
+        mostrarNotificacion('Selecciona una imagen JPG, PNG o WebP de máximo 4 MB.', 'error');
+        return;
+    }
+
+    const lector = new FileReader();
+    guardarButton.disabled = true;
+    lector.onload = () => {
+        if (solicitud !== solicitudLecturaFoto) return;
+        guardarButton.disabled = false;
+        if (typeof lector.result !== 'string') {
+            mostrarNotificacion('No se pudo leer la imagen seleccionada.', 'error');
+            return;
+        }
+        fotoNegocioPendiente = lector.result;
+        mostrarFotoNegocio(preview, placeholder, fotoNegocioPendiente);
+    };
+    lector.onerror = () => {
+        if (solicitud !== solicitudLecturaFoto) return;
+        guardarButton.disabled = false;
+        mostrarNotificacion('No se pudo leer la imagen seleccionada.', 'error');
+    };
+    lector.readAsDataURL(archivo);
+}
+
+function actualizarPerfilNegocio(datos = configuracion) {
+    const nombre = datos.nombre_negocio || 'Mi Negocio';
+    const nombreCorto = document.getElementById('business-profile-name');
+    const nombreCompleto = document.getElementById('business-profile-name-full');
+    const rif = document.getElementById('business-profile-rif');
+    const pagoMovil = document.getElementById('business-profile-pago-movil');
+    if (!nombreCorto || !nombreCompleto || !rif || !pagoMovil) return;
+
+    nombreCorto.textContent = nombre;
+    nombreCompleto.textContent = nombre;
+    rif.textContent = datos.rif || 'No configurado';
+    pagoMovil.textContent = datos.pago_movil_info || 'No configurado';
+    rif.parentElement.hidden = !datos.rif;
+    pagoMovil.parentElement.hidden = !datos.pago_movil_info;
+
+    const foto = datos.foto_negocio || '';
+    mostrarFotoNegocio(
+        document.getElementById('business-profile-avatar-image'),
+        document.getElementById('business-profile-avatar-placeholder'),
+        foto
+    );
+    mostrarFotoNegocio(
+        document.getElementById('business-profile-popover-image'),
+        document.getElementById('business-profile-popover-placeholder'),
+        foto
+    );
+}
+
+export function inicializarMiniPerfilNegocio() {
+    const toggle = document.getElementById('business-profile-toggle');
+    const container = document.getElementById('business-profile-container');
+    const popover = document.getElementById('business-profile-popover');
+    const close = document.getElementById('business-profile-close');
+    if (!toggle || !container || !popover) return;
+
+    actualizarPerfilNegocio();
+    if (toggle.dataset.profileInitialized === 'true') return;
+    toggle.dataset.profileInitialized = 'true';
+    const setAbierto = abierto => {
+        popover.hidden = !abierto;
+        toggle.setAttribute('aria-expanded', String(abierto));
+    };
+    toggle.addEventListener('click', () => setAbierto(popover.hidden));
+    close?.addEventListener('click', () => setAbierto(false));
+    document.addEventListener('click', event => {
+        if (!container.contains(event.target)) setAbierto(false);
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') setAbierto(false);
+    });
+}
+
 async function guardarDatosNegocio() {
     const nombre = document.getElementById('config-nombre').value.trim();
     const rif = document.getElementById('config-rif').value.trim();
     const pagoMovil = document.getElementById('config-pago-movil').value.trim();
     if (!nombre) return mostrarNotificacion('El nombre no puede estar vacío', 'error');
-    await updateConfig({ nombre_negocio: nombre, rif, pago_movil_info: pagoMovil });
-    setConfiguracion({ ...configuracion, nombre_negocio: nombre, rif, pago_movil_info: pagoMovil });
+    const nuevosDatos = { nombre_negocio: nombre, rif, pago_movil_info: pagoMovil };
+    if (fotoNegocioPendiente !== undefined) nuevosDatos.foto_negocio = fotoNegocioPendiente;
+    try {
+        await updateConfig(nuevosDatos);
+    } catch (error) {
+        console.error('No se pudieron guardar los datos del negocio:', error);
+        mostrarNotificacion(error.message || 'No se pudieron guardar los datos del negocio.', 'error');
+        return;
+    }
+    fotoNegocioActual = fotoNegocioPendiente === undefined ? fotoNegocioActual : fotoNegocioPendiente;
+    fotoNegocioPendiente = undefined;
+    setConfiguracion({ ...configuracion, ...nuevosDatos });
+    actualizarPerfilNegocio(configuracion);
     mostrarNotificacion('Datos del negocio actualizados');
 }
 

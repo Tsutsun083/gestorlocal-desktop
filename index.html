@@ -70,14 +70,39 @@
                 </li>
               
             
-            <div class="user-info">
-                <div class="user-avatar">
-                    <i class="fas fa-user-circle"></i>
-                </div>
-                <div class="user-details">
-                    <strong>Mayra</strong>
-                    <small>Inverciones Rodrilara</small>
-                </div>
+            <div class="business-profile-container" id="business-profile-container">
+                <button type="button" class="user-info" id="business-profile-toggle"
+                        aria-expanded="false" aria-controls="business-profile-popover" aria-haspopup="dialog">
+                    <span class="user-avatar">
+                        <img id="business-profile-avatar-image" alt="" hidden>
+                        <i class="fas fa-store" id="business-profile-avatar-placeholder" aria-hidden="true"></i>
+                    </span>
+                    <span class="user-details">
+                        <strong id="business-profile-name">Mi Negocio</strong>
+                        <small>Ver perfil del negocio</small>
+                    </span>
+                    <i class="fas fa-chevron-up business-profile-chevron" aria-hidden="true"></i>
+                </button>
+                <section class="business-profile-popover" id="business-profile-popover"
+                         role="dialog" aria-labelledby="business-profile-name-full" hidden>
+                    <button type="button" class="business-profile-close" id="business-profile-close"
+                            aria-label="Cerrar perfil"><i class="fas fa-times" aria-hidden="true"></i></button>
+                    <div class="business-profile-popover-avatar">
+                        <img id="business-profile-popover-image" alt="" hidden>
+                        <i class="fas fa-store" id="business-profile-popover-placeholder" aria-hidden="true"></i>
+                    </div>
+                    <h2 id="business-profile-name-full">Mi Negocio</h2>
+                    <dl class="business-profile-details">
+                        <div id="business-profile-rif-row">
+                            <dt>RIF</dt>
+                            <dd id="business-profile-rif">No configurado</dd>
+                        </div>
+                        <div id="business-profile-pago-row">
+                            <dt>Contacto / Pago Móvil</dt>
+                            <dd id="business-profile-pago-movil">No configurado</dd>
+                        </div>
+                    </dl>
+                </section>
             </div>
         </nav>
 

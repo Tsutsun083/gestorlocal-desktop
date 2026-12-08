@@ -527,6 +527,7 @@ async function migrarEsquema() {
   await agregarColumnasSiFaltan('configuracion', [
     { nombre: 'rif', definicion: 'rif TEXT' },
     { nombre: 'pago_movil_info', definicion: 'pago_movil_info TEXT' },
+    { nombre: 'foto_negocio', definicion: 'foto_negocio TEXT' },
     { nombre: 'tema', definicion: "tema TEXT DEFAULT 'claro'" },
     { nombre: 'color_primario', definicion: "color_primario TEXT DEFAULT '#2563eb'" }
   ]);
@@ -539,6 +540,7 @@ async function migrarEsquema() {
   ]);
   await migrarDetallesVentaACascade();
   await migrarEstadosYRecepcionesCompra();
+  await migrarMovimientosInventario();
   await ejecutar(`CREATE TRIGGER IF NOT EXISTS tr_ordenes_estado_update
     AFTER UPDATE OF estado ON ordenes_compra
     BEGIN
@@ -557,6 +559,81 @@ async function migrarEsquema() {
   if (erroresFK.length > 0) {
     throw new Error(`La migración dejó ${erroresFK.length} relaciones foráneas inválidas.`);
   }
+}
+
+async function migrarMovimientosInventario() {
+  await ejecutar(`CREATE TABLE IF NOT EXISTS movimientos_inventario (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    tipo TEXT NOT NULL CHECK (tipo IN ('entrada', 'salida')),
+    motivo TEXT NOT NULL,
+    producto_id INTEGER NOT NULL,
+    cantidad REAL NOT NULL CHECK (cantidad > 0),
+    unidad TEXT,
+    valor_unitario_bs REAL,
+    valor_unitario_usd REAL,
+    tasa_bcv REAL,
+    referencia_origen TEXT,
+    referencia_id INTEGER,
+    referencia_detalle_id INTEGER,
+    observaciones TEXT,
+    FOREIGN KEY (producto_id) REFERENCES productos(id)
+  )`);
+  await ejecutar('CREATE INDEX IF NOT EXISTS idx_movimientos_inventario_fecha ON movimientos_inventario(fecha DESC, id DESC)');
+  await ejecutar('CREATE INDEX IF NOT EXISTS idx_movimientos_inventario_producto ON movimientos_inventario(producto_id, fecha DESC)');
+  await ejecutar('CREATE INDEX IF NOT EXISTS idx_movimientos_inventario_referencia ON movimientos_inventario(referencia_origen, referencia_detalle_id)');
+
+  await ejecutar(`INSERT INTO movimientos_inventario
+    (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+     tasa_bcv, referencia_origen, referencia_id, referencia_detalle_id, observaciones)
+    SELECT v.fecha, 'salida', 'venta', vd.producto_id, vd.cantidad, vd.unidad,
+      vd.precio_unitario,
+      CASE WHEN COALESCE(v.tasa_bcv, vd.tasa_bcv, 0) > 0
+        THEN vd.precio_unitario / COALESCE(NULLIF(v.tasa_bcv, 0), NULLIF(vd.tasa_bcv, 0))
+        ELSE NULL END,
+      COALESCE(NULLIF(v.tasa_bcv, 0), NULLIF(vd.tasa_bcv, 0)),
+      'venta', v.id, vd.id, 'Importado del historial de ventas'
+    FROM venta_detalles vd
+    JOIN ventas v ON v.id = vd.venta_id
+    WHERE vd.producto_id IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM movimientos_inventario mi
+        WHERE mi.referencia_origen = 'venta' AND mi.referencia_detalle_id = vd.id
+      )`);
+  await ejecutar(`INSERT INTO movimientos_inventario
+    (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+     tasa_bcv, referencia_origen, referencia_id, referencia_detalle_id, observaciones)
+    SELECT va.fecha, 'salida', 'venta', vda.producto_id, vda.cantidad, vda.unidad,
+      vda.precio_unitario,
+      CASE WHEN COALESCE(va.tasa_bcv, vda.tasa_bcv, 0) > 0
+        THEN vda.precio_unitario / COALESCE(NULLIF(va.tasa_bcv, 0), NULLIF(vda.tasa_bcv, 0))
+        ELSE NULL END,
+      COALESCE(NULLIF(va.tasa_bcv, 0), NULLIF(vda.tasa_bcv, 0)),
+      'venta_archivada', va.id, vda.id, 'Importado del historial de ventas archivadas'
+    FROM venta_detalles_archivadas vda
+    JOIN ventas_archivadas va ON va.id = vda.venta_id
+    WHERE vda.producto_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM productos p WHERE p.id = vda.producto_id)
+      AND NOT EXISTS (
+        SELECT 1 FROM movimientos_inventario mi
+        WHERE mi.referencia_origen = 'venta_archivada' AND mi.referencia_detalle_id = vda.id
+      )`);
+  await ejecutar(`INSERT INTO movimientos_inventario
+    (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+     tasa_bcv, referencia_origen, referencia_id, referencia_detalle_id, observaciones)
+    SELECT COALESCE(o.fecha_recibido, o.fecha_orden), 'entrada', 'compra', d.producto_id,
+      d.cantidad_recibida, p.unidad_medida, d.precio_unitario * COALESCE(NULLIF(c.tasa_bcv_actual, 0), 1),
+      d.precio_unitario, COALESCE(NULLIF(c.tasa_bcv_actual, 0), 1),
+      'compra_legacy', o.id, d.id, 'Importado de cantidades recibidas en órdenes existentes'
+    FROM detalle_compra d
+    JOIN ordenes_compra o ON o.id = d.orden_id
+    JOIN productos p ON p.id = d.producto_id
+    LEFT JOIN configuracion c ON c.id = 1
+    WHERE d.cantidad_recibida > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM movimientos_inventario mi
+        WHERE mi.referencia_origen = 'compra_legacy' AND mi.referencia_detalle_id = d.id
+      )`);
 }
 
 async function asegurarUsuariosIniciales() {
@@ -773,6 +850,7 @@ function crearTablas() {
         actualizado_en DATETIME DEFAULT CURRENT_TIMESTAMP,
         rif TEXT,
         pago_movil_info TEXT,
+        foto_negocio TEXT,
         tema TEXT DEFAULT 'claro',
         color_primario TEXT DEFAULT '#2563eb'
       )`, function(err) {
@@ -1144,59 +1222,55 @@ registrarIPC('get-categorias', ['admin', 'vendedor'], async () => {
 });
 
 registrarIPC('add-producto', ['admin'], async (event, producto) => {
-  return withDbReady(() => {
-    return new Promise((resolve, reject) => {
-      const { 
-        nombre, 
-        precio_base_usd, 
-        margen_sugerido, 
-        categoria_id, 
-        stock_minimo,
-        stock_actual,
-        usar_calculo_automatico,
-        precio_manual_bs,
-        unidad_medida,
-        marca,                 // ← nuevo
-        proveedor_id,          // ← nuevo
-        fecha_vencimiento      // ← nuevo
-      } = producto;
+  return withDbReady(async () => {
+    const {
+      nombre, precio_base_usd, margen_sugerido, categoria_id, stock_minimo, stock_actual,
+      usar_calculo_automatico, precio_manual_bs, unidad_medida, marca, proveedor_id,
+      fecha_vencimiento
+    } = producto;
+    const stockInicial = stock_actual === undefined || stock_actual === null ? 0 : Number(stock_actual);
+    if (!Number.isFinite(stockInicial) || stockInicial < 0 ||
+        (stock_minimo !== undefined && (!Number.isFinite(Number(stock_minimo)) || Number(stock_minimo) < 0)) ||
+        (precio_base_usd && precio_base_usd < 0) || (precio_manual_bs && precio_manual_bs < 0)) {
+      throw new Error('Los valores de stock y precio no pueden ser negativos');
+    }
 
-      if (stock_actual < 0 || stock_minimo < 0 || (precio_base_usd && precio_base_usd < 0) || (precio_manual_bs && precio_manual_bs < 0)) {
-        return reject(new Error('Los valores de stock y precio no pueden ser negativos'));
-      }
-      
-      const sql = `INSERT INTO productos (
-        nombre, precio_base_usd, margen_sugerido, categoria_id, 
+    await ejecutar('BEGIN IMMEDIATE');
+    try {
+      const resultado = await ejecutar(`INSERT INTO productos (
+        nombre, precio_base_usd, margen_sugerido, categoria_id,
         stock_minimo, stock_actual, usar_calculo_automatico, precio_manual_bs, unidad_medida,
         marca, proveedor_id, fecha_vencimiento, activo
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`;
-      
-      db.run(sql, 
-        [
-          nombre, 
-          precio_base_usd, 
-          margen_sugerido, 
-          categoria_id, 
-          stock_minimo, 
-          stock_actual, 
-          usar_calculo_automatico ? 1 : 0, 
-          precio_manual_bs, 
-          unidad_medida,
-          marca || null,
-          proveedor_id || null,
-          fecha_vencimiento || null
-        ], 
-        function(err) {
-          if (err) {
-            console.error('❌ Error insertando:', err);
-            reject(err);
-          } else {
-            console.log('✅ Producto insertado ID:', this.lastID, 'Stock:', stock_actual);
-            resolve({ id: this.lastID, success: true });
-          }
-        }
-      );
-    });
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`, [
+        nombre, precio_base_usd, margen_sugerido, categoria_id, stock_minimo, stockInicial,
+        usar_calculo_automatico ? 1 : 0, precio_manual_bs, unidad_medida,
+        marca || null, proveedor_id || null, fecha_vencimiento || null
+      ]);
+
+      if (stockInicial > 0) {
+        const configuracionActual = await consultar('SELECT tasa_bcv_actual FROM configuracion WHERE id = 1');
+        const tasa = Number(configuracionActual?.tasa_bcv_actual);
+        const tasaEfectiva = Number.isFinite(tasa) && tasa > 0 ? tasa : 1;
+        const precioBs = usar_calculo_automatico
+          ? Number(precio_base_usd || 0) * (1 + Number(margen_sugerido || 30) / 100) * tasaEfectiva
+          : Number(precio_manual_bs || 0);
+        await ejecutar(`INSERT INTO movimientos_inventario
+          (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+           tasa_bcv, referencia_origen, referencia_id, observaciones)
+          VALUES (datetime('now', 'localtime'), 'entrada', 'saldo_inicial', ?, ?, ?, ?, ?, ?, 'producto', ?, 'Stock inicial del producto')`, [
+          resultado.lastID, stockInicial, unidad_medida || 'unidad', precioBs,
+          precioBs / tasaEfectiva, tasaEfectiva, resultado.lastID
+        ]);
+      }
+
+      await ejecutar('COMMIT');
+      console.log('✅ Producto insertado ID:', resultado.lastID, 'Stock:', stockInicial);
+      return { id: resultado.lastID, success: true };
+    } catch (error) {
+      await ejecutar('ROLLBACK');
+      console.error('❌ Error insertando:', error);
+      throw error;
+    }
   });
 });
 registrarIPC('get-productos', ['admin', 'vendedor'], async () => {
@@ -1336,28 +1410,23 @@ registrarIPC('buscar-productos-filtros', ['admin'], async (event, filtros) => {
 });
 
 registrarIPC('update-producto', ['admin'], async (event, id, producto) => {
-  return withDbReady(() => {
-    return new Promise((resolve, reject) => {
-      const { 
-        nombre, 
-        precio_base_usd, 
-        margen_sugerido, 
-        categoria_id, 
-        stock_minimo,
-        stock_actual,
-        usar_calculo_automatico,
-        precio_manual_bs,
-        unidad_medida,
-        marca,                 // ← nuevo
-        proveedor_id,          // ← nuevo
-        fecha_vencimiento      // ← nuevo
-      } = producto;
+  return withDbReady(async () => {
+    const {
+      nombre, precio_base_usd, margen_sugerido, categoria_id, stock_minimo, stock_actual,
+      usar_calculo_automatico, precio_manual_bs, unidad_medida, marca, proveedor_id,
+      fecha_vencimiento
+    } = producto;
+    if ((stock_actual !== undefined && (!Number.isFinite(Number(stock_actual)) || Number(stock_actual) < 0)) ||
+        (stock_minimo !== undefined && Number(stock_minimo) < 0) ||
+        (precio_base_usd && precio_base_usd < 0) || (precio_manual_bs && precio_manual_bs < 0)) {
+      throw new Error('Los valores de stock y precio no pueden ser negativos');
+    }
 
-      if (stock_actual < 0 || stock_minimo < 0 || (precio_base_usd && precio_base_usd < 0) || (precio_manual_bs && precio_manual_bs < 0)) {
-        return reject(new Error('Los valores de stock y precio no pueden ser negativos'));
-      }
-      
-      const sql = `UPDATE productos SET 
+    await ejecutar('BEGIN IMMEDIATE');
+    try {
+      const anterior = await consultar('SELECT stock_actual FROM productos WHERE id = ?', [id]);
+      if (!anterior) throw new Error('El producto que intentas actualizar no existe.');
+      const resultado = await ejecutar(`UPDATE productos SET
         nombre = COALESCE(?, nombre),
         precio_base_usd = COALESCE(?, precio_base_usd),
         margen_sugerido = COALESCE(?, margen_sugerido),
@@ -1370,35 +1439,47 @@ registrarIPC('update-producto', ['admin'], async (event, id, producto) => {
         marca = COALESCE(?, marca),
         proveedor_id = COALESCE(?, proveedor_id),
         fecha_vencimiento = COALESCE(?, fecha_vencimiento)
-        WHERE id = ?`;
-      
-      db.run(sql, 
-        [
-          nombre || null,
-          precio_base_usd || null,
-          margen_sugerido || null,
-          categoria_id || null,
-          stock_minimo !== undefined ? stock_minimo : null,
-          stock_actual !== undefined ? stock_actual : null,
-          usar_calculo_automatico !== undefined ? usar_calculo_automatico : null,
-          precio_manual_bs || null,
-          unidad_medida || null,
-          marca || null,
-          proveedor_id !== undefined && proveedor_id !== null ? proveedor_id : null,
-          fecha_vencimiento || null,
-          id
-        ], 
-        function(err) {
-          if (err) {
-            console.error('❌ Error SQL en update-producto:', err);
-            reject(err);
-          } else {
-            console.log('✅ Producto actualizado ID:', id, 'Stock:', stock_actual);
-            resolve({ success: true, changes: this.changes });
-          }
-        }
-      );
-    });
+        WHERE id = ?`, [
+        nombre || null, precio_base_usd || null, margen_sugerido || null, categoria_id || null,
+        stock_minimo !== undefined ? stock_minimo : null,
+        stock_actual !== undefined ? stock_actual : null,
+        usar_calculo_automatico !== undefined ? usar_calculo_automatico : null,
+        precio_manual_bs || null, unidad_medida || null, marca || null,
+        proveedor_id !== undefined && proveedor_id !== null ? proveedor_id : null,
+        fecha_vencimiento || null, id
+      ]);
+
+      const stockAnterior = Number(anterior.stock_actual) || 0;
+      const stockNuevo = stock_actual === undefined ? stockAnterior : Number(stock_actual);
+      if (stockNuevo !== stockAnterior) {
+        const actualizado = await consultar(`SELECT p.stock_actual, p.stock_minimo, p.unidad_medida,
+          p.precio_base_usd, p.precio_manual_bs, p.margen_sugerido, p.usar_calculo_automatico,
+          c.tasa_bcv_actual
+          FROM productos p CROSS JOIN configuracion c
+          WHERE p.id = ? AND c.id = 1`, [id]);
+        const tasa = Number(actualizado?.tasa_bcv_actual);
+        const tasaEfectiva = Number.isFinite(tasa) && tasa > 0 ? tasa : 1;
+        const precioBs = actualizado?.usar_calculo_automatico
+          ? Number(actualizado.precio_base_usd || 0) * (1 + Number(actualizado.margen_sugerido || 30) / 100) * tasaEfectiva
+          : Number(actualizado?.precio_manual_bs || 0);
+        const tipo = stockNuevo > stockAnterior ? 'entrada' : 'salida';
+        await ejecutar(`INSERT INTO movimientos_inventario
+          (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+           tasa_bcv, referencia_origen, referencia_id, observaciones)
+          VALUES (datetime('now', 'localtime'), ?, 'ajuste', ?, ?, ?, ?, ?, ?, 'ajuste_producto', ?, 'Ajuste desde la edición del producto')`, [
+          tipo, id, Math.abs(stockNuevo - stockAnterior), actualizado?.unidad_medida || 'unidad',
+          precioBs, precioBs / tasaEfectiva, tasaEfectiva, id
+        ]);
+      }
+
+      await ejecutar('COMMIT');
+      console.log('✅ Producto actualizado ID:', id, 'Stock:', stockNuevo);
+      return { success: true, changes: resultado.changes };
+    } catch (error) {
+      await ejecutar('ROLLBACK');
+      console.error('❌ Error SQL en update-producto:', error);
+      throw error;
+    }
   });
 });
 
@@ -1476,33 +1557,51 @@ registrarIPC('registrar-venta', ['admin', 'vendedor'], async (event, ventaData) 
             
             db.run(sql, params, function(err) {
               if (err) error = true;
+              const detalleVentaId = err ? null : this.lastID;
               db.run(`UPDATE productos SET stock_actual = stock_actual - ? WHERE id = ? AND stock_actual >= ?`, [item.cantidad, item.producto_id, item.cantidad], function(err) {
                 if (err) error = true;
                 else if (this.changes !== 1) {
                   error = true;
                   stockInsuficiente = true;
                 }
-                pendientes--;
-                
-                if (pendientes === 0) {
-                  if (error) { 
-                      db.run('ROLLBACK'); 
-                      reject(new Error(stockInsuficiente ? 'Stock insuficiente para completar la venta' : 'Error en la venta'));
-                  } else { 
-                      if (metodoPago === 'credito' && clienteId) {
-                          db.run(`UPDATE clientes SET deuda = deuda + ? WHERE id = ?`, [total, clienteId], (errDeuda) => {
-                              if (errDeuda) {
-                                  db.run('ROLLBACK');
-                                  reject(new Error('Error actualizando deuda del cliente'));
-                              } else {
-                                      confirmarVenta(ventaId);
-                              }
-                          });
+                const terminarLinea = () => {
+                  pendientes--;
+                  if (pendientes !== 0) return;
+                  if (error) {
+                    db.run('ROLLBACK');
+                    reject(new Error(stockInsuficiente ? 'Stock insuficiente para completar la venta' : 'Error en la venta'));
+                  } else if (metodoPago === 'credito' && clienteId) {
+                    db.run(`UPDATE clientes SET deuda = deuda + ? WHERE id = ?`, [total, clienteId], (errDeuda) => {
+                      if (errDeuda) {
+                        db.run('ROLLBACK');
+                        reject(new Error('Error actualizando deuda del cliente'));
                       } else {
-                          confirmarVenta(ventaId);
+                        confirmarVenta(ventaId);
                       }
+                    });
+                  } else {
+                    confirmarVenta(ventaId);
                   }
+                };
+                if (err || error || this.changes !== 1 || detalleVentaId === null) {
+                  terminarLinea();
+                  return;
                 }
+
+                const tasaEfectiva = Number(tasaDelMomento) > 0 ? Number(tasaDelMomento) : 1;
+                db.run(`INSERT INTO movimientos_inventario
+                  (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+                   tasa_bcv, referencia_origen, referencia_id, referencia_detalle_id, observaciones)
+                  VALUES (datetime('now', 'localtime'), 'salida', 'venta', ?, ?, ?, ?, ?, ?, 'venta', ?, ?, ?)`,
+                [
+                  item.producto_id, item.cantidad, item.unidad || null, item.precio_unitario,
+                  Number(item.precio_unitario) / tasaEfectiva, tasaEfectiva,
+                  ventaId, detalleVentaId,
+                  item.tipo_ingreso === 'monto' ? 'Venta ingresada por monto' : null
+                ], movimientoError => {
+                  if (movimientoError) error = true;
+                  terminarLinea();
+                });
               });
             });
           });
@@ -1644,7 +1743,12 @@ registrarIPC('recibir-orden', ['admin'], async (event, ordenId, itemsModificados
       }
 
       db.all(
-        'SELECT id, producto_id, cantidad, cantidad_recibida FROM detalle_compra WHERE orden_id = ?',
+        `SELECT d.id, d.producto_id, d.cantidad, d.cantidad_recibida, d.precio_unitario,
+          p.unidad_medida, c.tasa_bcv_actual
+         FROM detalle_compra d
+         JOIN productos p ON p.id = d.producto_id
+         LEFT JOIN configuracion c ON c.id = 1
+         WHERE d.orden_id = ?`,
         [ordenId],
         (detailsError, detalles) => {
           if (detailsError) return reject(detailsError);
@@ -1731,8 +1835,23 @@ registrarIPC('recibir-orden', ['admin'], async (event, ordenId, itemsModificados
                     function(stockError) {
                       if (stockError || this.changes !== 1) {
                         fallo = stockError || new Error('No se pudo actualizar el inventario del producto.');
+                        terminarLinea();
+                        return;
                       }
-                      terminarLinea();
+                      const tasa = Number(detalle.tasa_bcv_actual);
+                      const tasaEfectiva = Number.isFinite(tasa) && tasa > 0 ? tasa : 1;
+                      db.run(`INSERT INTO movimientos_inventario
+                        (fecha, tipo, motivo, producto_id, cantidad, unidad, valor_unitario_bs, valor_unitario_usd,
+                         tasa_bcv, referencia_origen, referencia_id, referencia_detalle_id, observaciones)
+                        VALUES (datetime('now', 'localtime'), 'entrada', 'compra', ?, ?, ?, ?, ?, ?, 'compra', ?, ?, ?)`,
+                      [
+                        detalle.producto_id, cantidad, detalle.unidad_medida || null,
+                        Number(detalle.precio_unitario) * tasaEfectiva, Number(detalle.precio_unitario),
+                        tasaEfectiva, ordenId, detalle.id, `Recepción de orden de compra #${ordenId}`
+                      ], movementError => {
+                        if (movementError) fallo = movementError;
+                        terminarLinea();
+                      });
                     }
                   );
                 }
@@ -1830,6 +1949,21 @@ registrarIPC('get-historial-ventas', ['admin'], async () => {
   }));
 });
 
+registrarIPC('get-ventas-exportacion-csv', ['admin'], async () => {
+  return withDbReady(() => consultarTodos(`
+    SELECT id, fecha, total, metodo_pago, tasa_bcv, cliente_nombre
+    FROM (
+      SELECT v.id, v.fecha, v.total, v.metodo_pago, v.tasa_bcv, c.nombre AS cliente_nombre
+      FROM ventas v
+      LEFT JOIN clientes c ON v.cliente_id = c.id
+      UNION ALL
+      SELECT id, fecha, total, metodo_pago, tasa_bcv, cliente_nombre
+      FROM ventas_archivadas
+    )
+    ORDER BY fecha DESC, id DESC
+  `));
+});
+
 registrarIPC('get-totales-reportes', ['admin'], async () => {
   return withDbReady(() => new Promise((resolve, reject) => {
     // Excluimos el crédito de los 3 cálculos (hoy, semana y mes)
@@ -1849,6 +1983,146 @@ registrarIPC('get-totales-reportes', ['admin'], async () => {
       else resolve({ hoy: row?.hoy || 0, semana: row?.semana || 0, mes: row?.mes || 0 });
     });
   }));
+});
+
+registrarIPC('get-reporte-inventario', ['admin'], async (event, filtros = {}) => {
+  if (!filtros || typeof filtros !== 'object' || Array.isArray(filtros)) {
+    throw new Error('Los filtros del reporte no son válidos.');
+  }
+  const fechaDesde = filtros.fechaDesde || null;
+  const fechaHasta = filtros.fechaHasta || null;
+  const tipo = filtros.tipo || 'todos';
+  const limiteSolicitado = Number.parseInt(filtros.limite, 10);
+  const desplazamientoSolicitado = Number.parseInt(filtros.desplazamiento, 10);
+  const limite = Math.min(Math.max(limiteSolicitado || 50, 1), 200);
+  const desplazamiento = Math.min(Math.max(desplazamientoSolicitado || 0, 0), 10000000);
+  const fechaValida = valor => valor === null || (typeof valor === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(valor));
+  if (!fechaValida(fechaDesde) || !fechaValida(fechaHasta)) {
+    throw new Error('El rango de fechas del reporte no es válido.');
+  }
+  if (fechaDesde && fechaHasta && fechaDesde > fechaHasta) {
+    throw new Error('La fecha inicial no puede ser posterior a la fecha final.');
+  }
+  if (!['todos', 'entrada', 'salida'].includes(tipo)) {
+    throw new Error('El tipo de movimiento seleccionado no es válido.');
+  }
+
+  return withDbReady(async () => {
+    for (const fecha of [fechaDesde, fechaHasta]) {
+      if (fecha) {
+        const validada = await consultar('SELECT date(?) AS fecha', [fecha]);
+        if (validada?.fecha !== fecha) throw new Error('El rango de fechas del reporte no es válido.');
+      }
+    }
+    const config = await consultar('SELECT tasa_bcv_actual FROM configuracion WHERE id = 1');
+    const tasaActual = Number(config?.tasa_bcv_actual);
+    const tasa = Number.isFinite(tasaActual) && tasaActual > 0 ? tasaActual : 1;
+    const inventario = await consultarTodos(`SELECT p.id, p.nombre, p.categoria_id,
+      COALESCE(c.nombre, 'Sin categoría') AS categoria_nombre,
+      COALESCE(p.stock_actual, 0) AS stock_actual,
+      COALESCE(p.stock_minimo, 0) AS stock_minimo,
+      COALESCE(p.unidad_medida, 'unidad') AS unidad,
+      CASE WHEN p.usar_calculo_automatico = 1
+        THEN COALESCE(p.precio_base_usd, 0) * (1 + COALESCE(p.margen_sugerido, 30) / 100) * ?
+        ELSE COALESCE(p.precio_manual_bs, 0)
+      END AS precio_unitario_bs
+      FROM productos p
+      LEFT JOIN categorias c ON c.id = p.categoria_id
+      WHERE p.activo = 1
+      ORDER BY p.nombre COLLATE NOCASE`, [tasa]);
+
+    const condiciones = [];
+    const parametrosFecha = [];
+    if (fechaDesde) {
+      condiciones.push("date(m.fecha) >= date(?)");
+      parametrosFecha.push(fechaDesde);
+    }
+    if (fechaHasta) {
+      condiciones.push("date(m.fecha) <= date(?)");
+      parametrosFecha.push(fechaHasta);
+    }
+    const filtroFecha = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    const agregadosPorUnidad = await consultarTodos(`SELECT
+      COALESCE(NULLIF(unidad, ''), 'unidad') AS unidad,
+      COALESCE(SUM(CASE WHEN tipo = 'entrada' THEN cantidad ELSE 0 END), 0) AS total_entradas,
+      COALESCE(SUM(CASE WHEN tipo = 'salida' THEN cantidad ELSE 0 END), 0) AS total_salidas,
+      COUNT(*) AS cantidad_movimientos
+      FROM movimientos_inventario m ${filtroFecha}
+      GROUP BY COALESCE(NULLIF(unidad, ''), 'unidad')
+      ORDER BY unidad`, parametrosFecha);
+    const cantidadMovimientos = agregadosPorUnidad.reduce(
+      (total, unidad) => total + Number(unidad.cantidad_movimientos || 0),
+      0
+    );
+
+    const condicionesDetalle = [...condiciones];
+    const parametrosDetalle = [...parametrosFecha];
+    if (tipo !== 'todos') {
+      condicionesDetalle.push('m.tipo = ?');
+      parametrosDetalle.push(tipo);
+    }
+    const filtroDetalle = condicionesDetalle.length ? `WHERE ${condicionesDetalle.join(' AND ')}` : '';
+    const totalMovimientos = tipo === 'todos'
+      ? cantidadMovimientos
+      : (await consultar(
+        `SELECT COUNT(*) AS total FROM movimientos_inventario m ${filtroDetalle}`,
+        parametrosDetalle
+      )).total;
+    const movimientos = await consultarTodos(`SELECT m.id, m.fecha, m.tipo, m.motivo,
+      m.producto_id, COALESCE(p.nombre, 'Producto eliminado') AS producto_nombre,
+      m.cantidad, COALESCE(m.unidad, p.unidad_medida, 'unidad') AS unidad,
+      m.valor_unitario_bs, m.valor_unitario_usd, m.tasa_bcv,
+      m.referencia_origen, m.referencia_id, m.observaciones
+      FROM movimientos_inventario m
+      LEFT JOIN productos p ON p.id = m.producto_id
+      ${filtroDetalle}
+      ORDER BY m.fecha DESC, m.id DESC
+      LIMIT ? OFFSET ?`, [...parametrosDetalle, limite, desplazamiento]);
+
+    const inventarioConValores = inventario.map(producto => {
+      const stock = Number(producto.stock_actual) || 0;
+      const precioBs = Number(producto.precio_unitario_bs) || 0;
+      return {
+        ...producto,
+        stock_actual: stock,
+        stock_minimo: Number(producto.stock_minimo) || 0,
+        precio_unitario_bs: precioBs,
+        precio_unitario_usd: precioBs / tasa,
+        valor_total_bs: stock * precioBs,
+        valor_total_usd: stock * precioBs / tasa
+      };
+    });
+    const totalInventarioBs = inventarioConValores.reduce((total, producto) => total + producto.valor_total_bs, 0);
+    const productosStockBajo = inventarioConValores.filter(producto => producto.stock_actual <= producto.stock_minimo).length;
+    const productosSinStock = inventarioConValores.filter(producto => producto.stock_actual <= 0).length;
+    const totalesPorUnidad = agregadosPorUnidad.map(unidad => {
+      const entradas = Number(unidad.total_entradas) || 0;
+      const salidas = Number(unidad.total_salidas) || 0;
+      return {
+        unidad: unidad.unidad,
+        entradas,
+        salidas,
+        balance_neto: entradas - salidas
+      };
+    });
+
+    return {
+      tasa_bcv: tasa,
+      inventario: inventarioConValores,
+      movimientos,
+      resumen: {
+        total_inventario_bs: totalInventarioBs,
+        total_inventario_usd: totalInventarioBs / tasa,
+        totales_por_unidad: totalesPorUnidad,
+        productos_stock_bajo: productosStockBajo,
+        productos_sin_stock: productosSinStock,
+        total_movimientos: cantidadMovimientos
+      },
+      totalMovimientos,
+      limite,
+      desplazamiento
+    };
+  });
 });
 
 registrarIPC('get-ventas-archivadas', ['admin'], async (event, paginacion = {}) => {
@@ -2218,126 +2492,6 @@ registrarIPC('update-credenciales', ['admin'], async (event, { rol, nuevoUsuario
 });
 
 // ============================================
-// MANEJADORES IPC - EXPORTAR PDF MANUAL
-// ============================================
-registrarIPC('exportar-todas-ventas-pdf', ['admin'], async (event) => {
-    const { dialog, BrowserWindow } = require('electron');
-    const fs = require('fs');
-
-    return new Promise((resolve) => {
-        // 1. ¡PRIMERO LO PRIMERO! Buscamos la tasa del BCV pa' poder calcular
-        db.get(`SELECT tasa_bcv_actual FROM configuracion WHERE id = 1`, [], (err, config) => {
-            const tasaBCV = (config && config.tasa_bcv_actual) ? config.tasa_bcv_actual : 1;
-
-            // 2. Ahora sí, nos traemos todas las ventas
-            const query = `
-                SELECT id, fecha, total, metodo_pago, subtotal, descuento, cliente_id,
-                       tasa_bcv, cliente_nombre
-                FROM (
-                  SELECT v.id, v.fecha, v.total, v.metodo_pago, v.subtotal, v.descuento,
-                         v.cliente_id, v.tasa_bcv, c.nombre AS cliente_nombre
-                  FROM ventas v
-                  LEFT JOIN clientes c ON v.cliente_id = c.id
-                  UNION ALL
-                  SELECT id, fecha, total, metodo_pago, subtotal, descuento, cliente_id,
-                         tasa_bcv, cliente_nombre
-                  FROM ventas_archivadas
-                )
-                ORDER BY fecha DESC
-            `;
-            
-            db.all(query, [], async (err, ventas) => {
-                if (err) return resolve({ success: false, error: err.message });
-                if (!ventas || ventas.length === 0) return resolve({ success: false, empty: true });
-
-                let htmlFilas = '';
-                let gananciaTotalUSD = 0;
-                let gananciaTotalBs = 0;
-
-                ventas.forEach(venta => {
-                    const cliente = venta.cliente_nombre || 'Consumidor Final';
-                    const totalBs = parseFloat(venta.total) || 0; 
-                    const tasaUsar = venta.tasa_bcv || tasaBCV;
-                    const totalUSD = totalBs / tasaUsar; 
-
-                    if (venta.metodo_pago !== 'credito') {
-                        gananciaTotalUSD += totalUSD;
-                        gananciaTotalBs += totalBs;
-                    }
-
-                    htmlFilas += `
-                        <tr>
-                            <td>${venta.fecha}</td>
-                            <td>${cliente}</td>
-                            <td>${venta.metodo_pago || 'N/A'}</td>
-                            <td>$${totalUSD.toFixed(2)}</td>
-                            <td>Bs.${totalBs.toFixed(2)}</td>
-                        </tr>
-                    `;
-                });
-
-                const contenidoHTML = `
-                    <html>
-                    <head>
-                        <style>
-                            body { font-family: Arial, sans-serif; padding: 20px; }
-                            h2 { text-align: center; color: #1e293b; }
-                            table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 12px; }
-                            th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-                            th { background-color: #f8fafc; }
-                            .totales { margin-top: 20px; font-size: 18px; font-weight: bold; text-align: right; }
-                        </style>
-                    </head>
-                    <body>
-                        <h2>Reporte General de Ventas (Manual)</h2>
-                        <p><strong>Fecha de emisión:</strong> ${new Date().toLocaleString()}</p>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Fecha</th>
-                                    <th>Cliente</th>
-                                    <th>Método de Pago</th>
-                                    <th>Total (USD)</th>
-                                    <th>Total (Bs)</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${htmlFilas}
-                            </tbody>
-                        </table>
-                        <div class="totales">
-                            <p>Total Acumulado USD: $${gananciaTotalUSD.toFixed(2)}</p>
-                            <p>Total Acumulado Bs: Bs.${gananciaTotalBs.toFixed(2)}</p>
-                        </div>
-                    </body>
-                    </html>
-                `;
-
-                const pdfPath = await dialog.showSaveDialog({
-                    title: 'Guardar Reporte Manual de Ventas',
-                    defaultPath: `Reporte_Completo_${Date.now()}.pdf`,
-                    filters: [{ name: 'Archivos PDF', extensions: ['pdf'] }]
-                });
-
-                if (pdfPath.canceled) return resolve({ success: false, cancelado: true });
-
-                const printWindow = new BrowserWindow({ show: false });
-                await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(contenidoHTML)}`);
-                
-                try {
-                    const data = await printWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' });
-                    fs.writeFileSync(pdfPath.filePath, data);
-                    printWindow.close();
-                    resolve({ success: true, path: pdfPath.filePath });
-                } catch (error) {
-                    printWindow.close();
-                    resolve({ success: false, error: error.message });
-                }
-            });
-        });
-    });
-});
-// ============================================
 // VENTANA OCULTA PARA PDF AUTOMÁTICO
 // ============================================
 async function verificarYExportarVentas() {
@@ -2470,9 +2624,50 @@ async function archivarYEliminarVentas(ventas) {
 // ============================================
 
 registrarIPC('update-config', ['admin'], async (event, nuevosDatos) => {
+  const camposPermitidos = new Set([
+    'nombre_negocio',
+    'rif',
+    'pago_movil_info',
+    'foto_negocio',
+    'tema',
+    'color_primario'
+  ]);
+  if (!nuevosDatos || typeof nuevosDatos !== 'object' || Array.isArray(nuevosDatos)) {
+    throw new Error('Los datos de configuración no son válidos.');
+  }
+  const claves = Object.keys(nuevosDatos);
+  if (claves.some(clave => !camposPermitidos.has(clave))) {
+    throw new Error('La configuración incluye campos no permitidos.');
+  }
+  if (Object.prototype.hasOwnProperty.call(nuevosDatos, 'foto_negocio')) {
+    const foto = nuevosDatos.foto_negocio;
+    if (typeof foto !== 'string') {
+      throw new Error('La foto del negocio no es válida.');
+    }
+    if (foto !== '') {
+      const coincidencia = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(foto);
+      if (!coincidencia) throw new Error('Formato de foto del negocio no permitido.');
+      const imagen = Buffer.from(coincidencia[2], 'base64');
+      if (imagen.length === 0 || imagen.length > 4 * 1024 * 1024 || imagen.toString('base64') !== coincidencia[2]) {
+        throw new Error('La foto del negocio excede el tamaño permitido o está dañada.');
+      }
+
+      const tipo = coincidencia[1];
+      const esJpeg = tipo === 'jpeg' && imagen[0] === 0xff && imagen[1] === 0xd8 && imagen[2] === 0xff;
+      const esPng = tipo === 'png'
+        && imagen.length >= 8
+        && imagen.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const esWebp = tipo === 'webp'
+        && imagen.length >= 12
+        && imagen.toString('ascii', 0, 4) === 'RIFF'
+        && imagen.toString('ascii', 8, 12) === 'WEBP';
+      if (!esJpeg && !esPng && !esWebp) throw new Error('El contenido de la foto no coincide con su formato.');
+    }
+  }
+
   return withDbReady(() => {
     return new Promise((resolve, reject) => {
-      const campos = Object.keys(nuevosDatos).map(k => `${k} = ?`).join(', ');
+      const campos = claves.map(k => `${k} = ?`).join(', ');
       const valores = Object.values(nuevosDatos);
       if (campos.length === 0) return resolve({ success: true });
       db.run(`UPDATE configuracion SET ${campos} WHERE id = 1`, valores, function(err) {

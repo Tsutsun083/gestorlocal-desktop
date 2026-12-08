@@ -10,6 +10,9 @@ export async function cargarDatosIniciales() {
             setConfiguracion({
                 tasa_bcv: config.tasa_bcv_actual || 50.00,
                 nombre_negocio: config.nombre_negocio || 'Mi Negocio',
+                rif: config.rif || '',
+                pago_movil_info: config.pago_movil_info || '',
+                foto_negocio: config.foto_negocio || '',
                 tema: config.tema || 'claro',
                 color_primario: config.color_primario || '#2563eb'
             });
@@ -22,7 +25,7 @@ export async function cargarDatosIniciales() {
         setProductos(prods || []);
         
         console.log('✅ Datos cargados:', {
-            config: configuracion,
+            config: { ...configuracion, foto_negocio: configuracion.foto_negocio ? '[imagen]' : '' },
             categorias: cats.length,
             productos: prods.length
         });
@@ -38,6 +41,9 @@ function cargarDatosDemo() {
     setConfiguracion({ 
         tasa_bcv: 50.20, 
         nombre_negocio: 'Panadería Demo',
+        rif: '',
+        pago_movil_info: '',
+        foto_negocio: '',
         tema: 'claro',
         color_primario: '#2563eb'
     });

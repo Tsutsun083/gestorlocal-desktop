@@ -6,6 +6,9 @@
 export let configuracion = { 
     tasa_bcv: 50.00,
     nombre_negocio: 'Mi Negocio',
+    rif: '',
+    pago_movil_info: '',
+    foto_negocio: '',
     tema: 'claro',               // ← nuevo
     color_primario: '#2563eb'    // ← nuevo
 };

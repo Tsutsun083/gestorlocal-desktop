@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // REPORTES
     getHistorialVentas: () => ipcRenderer.invoke('get-historial-ventas'),
     getTotalesReportes: () => ipcRenderer.invoke('get-totales-reportes'),
+    getReporteInventario: (filtros) => ipcRenderer.invoke('get-reporte-inventario', filtros),
+    getVentasExportacionCSV: () => ipcRenderer.invoke('get-ventas-exportacion-csv'),
     getVentasArchivadas: (paginacion) => ipcRenderer.invoke('get-ventas-archivadas', paginacion),
     getDetallesVentaArchivada: (ventaId) => ipcRenderer.invoke('get-detalles-venta-archivada', ventaId),
     
@@ -56,8 +58,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     updateCredenciales: (datos) => ipcRenderer.invoke('update-credenciales', datos), 
     setUsuarioActual: (usuarioId) => ipcRenderer.invoke('set-usuario-actual', usuarioId),
 
-    // Exportar PDF
-    exportarTodasVentasPDF: () => ipcRenderer.invoke('exportar-todas-ventas-pdf'),
     onAutoSalesExportError: (callback) => {
         ipcRenderer.on('auto-sales-export-error', (event, message) => callback(message));
     },

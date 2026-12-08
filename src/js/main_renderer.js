@@ -8,7 +8,7 @@ import { loadCompras } from './compras.js';
 import { loadClientes } from './clientes.js';
 import { setUsuarioActual, usuarioActual, configuracion, setConfiguracion } from './state.js';
 import { validarLogin } from './database.js';
-import { aplicarTemaYColor, loadConfig } from './config.js';
+import { aplicarTemaYColor, loadConfig, inicializarMiniPerfilNegocio } from './config.js';
 
 // ============================================
 // ATAJOS DE TECLADO
@@ -194,6 +194,7 @@ async function mostrarPantallaLogin() {
                     localStorage.setItem('rol', res.usuario.rol);
                     document.getElementById('login-overlay').remove();
                     await cargarDatosIniciales();
+                    inicializarMiniPerfilNegocio();
                     if (typeof setupNavigation === 'function') setupNavigation();
                     if (typeof setupButtons === 'function') setupButtons();
                     aplicarPermisos(); // Aplicar permisos justo al entrar

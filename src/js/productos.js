@@ -4,6 +4,16 @@ import { productos, categorias, configuracion, setProductos, calcularPrecioBs } 
 import { getProductos, addProducto, buscarProductosFiltros, updateProducto, deleteProducto, getProveedores } from './database.js';
 import { crearModal, cerrarTodosLosModales, mostrarNotificacion } from './ui.js';
 
+function escapeHtml(valor) {
+    return String(valor ?? '').replace(/[&<>"']/g, caracter => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    })[caracter]);
+}
+
 // ============================================
 // CARGA INICIAL
 // ============================================
@@ -17,66 +27,84 @@ export async function loadProductos() {
 
 
 
-    // HTML con filtros y tabla
+    // Filtros y catálogo de productos
     content.innerHTML = `
-        <div style="display: flex; justify-content: space-between; margin-bottom: 20px;">
-            <h2>Gestión de Productos</h2>
-            <button class="btn btn-primary" id="btn-nuevo-producto">➕ Nuevo Producto</button>
-            <div id="paginador-productos" style="margin-top: 20px; text-align: center;"></div>
-        </div>
-
-        <!-- Filtros de búsqueda -->
-        <div class="filtros-productos" style="background: #f8fafc; padding: 15px; border-radius: 8px; margin-bottom: 20px;">
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px;">
-                <input type="text" id="filtro-nombre" class="form-control" placeholder="Nombre">
-                <select id="filtro-categoria" class="form-control">
-                    <option value="">Todas las categorías</option>
-                    ${categorias.map(c => `<option value="${c.id}">${c.nombre}</option>`).join('')}
-                </select>
-                <input type="text" id="filtro-marca" class="form-control" placeholder="Marca">
-                <select id="filtro-proveedor" class="form-control">
-                    <option value="">Todos los proveedores</option>
-                    ${await cargarOpcionesProveedores()}
-                </select>
-                <div style="display: flex; gap: 5px;">
-                    <input type="number" id="filtro-precio-min" class="form-control" placeholder="Precio min (Bs)" step="1">
-                    <input type="number" id="filtro-precio-max" class="form-control" placeholder="Precio max (Bs)" step="1">
+        <section class="productos-page">
+            <header class="productos-page-header">
+                <div>
+                    <p class="productos-eyebrow">INVENTARIO</p>
+                    <h2>Gestión de Productos</h2>
+                    <p class="productos-page-description">Administra tus productos, precios y existencias.</p>
                 </div>
-            </div>
-            <div style="margin-top: 10px; display: flex; gap: 10px;">
-                <button class="btn btn-primary" id="btn-buscar-productos">🔍 Buscar</button>
-                <button class="btn btn-secondary" id="btn-limpiar-filtros">🗑️ Limpiar</button>
-            </div>
-        </div>
+                <button class="btn btn-primary" id="btn-nuevo-producto">
+                    <i class="fas fa-plus" aria-hidden="true"></i> Nuevo Producto
+                </button>
+            </header>
 
-        <div class="productos-table-container">
-            <table class="productos-table">
-                <thead>
-                    <tr>
-                        <th>Nombre</th>
-                        <th>Categoría</th>
-                        <th>Marca</th>
-                        <th>Proveedor</th>
-                        <th>Vencimiento</th>
-                        <th>Precio Bs</th>
-                        <th>Stock Actual</th>
-                        <th>Stock Mínimo</th>
-                        <th>Estado</th>
-                        <th>Acciones</th>
-                    </tr>
-                </thead>
-                <tbody id="productos-tbody">
-                    <tr><td colspan="10">Cargando productos...</td></tr>
-                </tbody>
-            </table>
-        </div>
+            <section class="productos-filtros-card" aria-label="Filtros de productos">
+                <div class="productos-filtros-heading">
+                    <div>
+                        <h3>Buscar y filtrar</h3>
+                        <p>Combina los campos para encontrar productos específicos.</p>
+                    </div>
+                    <i class="fas fa-sliders-h" aria-hidden="true"></i>
+                </div>
+                <div class="productos-filtros-grid">
+                    <div class="productos-filtro-field">
+                        <label for="filtro-nombre">Nombre</label>
+                        <input type="text" id="filtro-nombre" class="form-control" placeholder="Buscar por nombre">
+                    </div>
+                    <div class="productos-filtro-field">
+                        <label for="filtro-categoria">Categoría</label>
+                        <select id="filtro-categoria" class="form-control">
+                            <option value="">Todas las categorías</option>
+                            ${categorias.map(c => `<option value="${c.id}">${escapeHtml(c.nombre)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="productos-filtro-field">
+                        <label for="filtro-marca">Marca</label>
+                        <input type="text" id="filtro-marca" class="form-control" placeholder="Buscar por marca">
+                    </div>
+                    <div class="productos-filtro-field">
+                        <label for="filtro-proveedor">Proveedor</label>
+                        <select id="filtro-proveedor" class="form-control">
+                            <option value="">Todos los proveedores</option>
+                            ${await cargarOpcionesProveedores()}
+                        </select>
+                    </div>
+                    <div class="productos-filtro-field productos-precio-rango">
+                        <label>Rango de precio (Bs)</label>
+                        <div>
+                            <input type="number" id="filtro-precio-min" class="form-control" placeholder="Mínimo" step="1">
+                            <input type="number" id="filtro-precio-max" class="form-control" placeholder="Máximo" step="1">
+                        </div>
+                    </div>
+                </div>
+                <div class="productos-filtros-actions">
+                    <button class="btn btn-primary" id="btn-buscar-productos">
+                        <i class="fas fa-search" aria-hidden="true"></i> Buscar
+                    </button>
+                    <button class="btn btn-secondary" id="btn-limpiar-filtros">
+                        <i class="fas fa-eraser" aria-hidden="true"></i> Limpiar filtros
+                    </button>
+                </div>
+            </section>
+
+            <div class="productos-catalogo-heading">
+                <h3>Catálogo</h3>
+                <div id="paginador-productos" class="productos-paginador"></div>
+            </div>
+            <div id="productos-grid" class="productos-grid" aria-live="polite">
+                <div class="productos-empty-state">Cargando productos...</div>
+            </div>
+        </section>
     `;
 
     // Función auxiliar para cargar opciones de proveedores
     async function cargarOpcionesProveedores() {
         try {
             const proveedores = await getProveedores();
-            return proveedores.map(p => `<option value="${p.id}">${p.nombre_empresa}</option>`).join('');
+            return proveedores.map(p => `<option value="${p.id}">${escapeHtml(p.nombre_empresa)}</option>`).join('');
         } catch { return ''; }
     }
 
@@ -101,50 +129,94 @@ export async function loadProductos() {
     const productos = resultado.productos;
     const total = resultado.total;
 
-    const tbody = document.getElementById('productos-tbody');
+    const catalogo = document.getElementById('productos-grid');
     if (!productos || productos.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="10">No se encontraron productos</td></tr>';
+        catalogo.innerHTML = `
+            <div class="productos-empty-state">
+                <i class="fas fa-box-open" aria-hidden="true"></i>
+                <strong>No se encontraron productos</strong>
+                <span>Prueba cambiando o limpiando los filtros.</span>
+            </div>
+        `;
         document.getElementById('paginador-productos').innerHTML = '';
         return;
     }
 
-    // Renderizar tabla (igual que antes)
-    tbody.innerHTML = productos.map(p => {
-        const stockActual = p.stock_actual || 0;
-        const stockMinimo = p.stock_minimo || 5;
+    catalogo.innerHTML = productos.map(p => {
+        const stockActual = Number(p.stock_actual) || 0;
+        const stockMinimo = Number(p.stock_minimo) || 5;
         const stockBajo = stockActual <= stockMinimo;
         const precioBs = calcularPrecioBs(p);
+        const tasa = Number(configuracion.tasa_bcv) || 50;
+        const precioUsd = precioBs / tasa;
+        const estadoStock = stockActual === 0
+            ? 'Sin stock'
+            : stockBajo ? 'Stock bajo' : 'Normal';
+        const estadoClase = stockActual === 0
+            ? 'sin-stock'
+            : stockBajo ? 'bajo' : 'normal';
         return `
-        <tr data-id="${p.id}">
-            <td>${p.nombre}</td>
-            <td>${p.categoria_nombre || 'Sin categoría'}</td>
-            <td>${p.marca || '-'}</td>
-            <td>${p.nombre_proveedor || '-'}</td>
-            <td>${p.fecha_vencimiento ? new Date(p.fecha_vencimiento).toLocaleDateString() : '-'}</td>
-            <td class="text-right">${precioBs.toLocaleString()} Bs</td>
-            <td class="text-center">
-                <span class="stock-badge ${stockBajo ? 'stock-bajo' : 'stock-normal'}">${stockActual.toFixed(2)}</span>
-            </td>
-            <td class="text-center">${stockMinimo}</td>
-            <td class="text-center">
-                ${stockActual === 0 ? '🔴 Sin stock' : (stockBajo ? '🟡 Stock bajo' : '🟢 Normal')}
-            </td>
-            <td class="text-center">
-                <button class="btn-icon btn-edit" data-id="${p.id}"><i class="fas fa-edit"></i></button>
-                <button class="btn-icon btn-delete" data-id="${p.id}"><i class="fas fa-trash"></i></button>
-            </td>
-        </tr>`;
+            <article class="producto-admin-card" data-producto-id="${escapeHtml(p.id)}"
+                     tabindex="0" aria-label="Abrir edición de ${escapeHtml(p.nombre)}">
+                <div class="producto-admin-card-top">
+                    <span class="producto-admin-categoria">${escapeHtml(p.categoria_nombre || 'Sin categoría')}</span>
+                    <span class="producto-admin-stock estado-${estadoClase}">
+                        <span class="producto-admin-stock-dot" aria-hidden="true"></span>${estadoStock}
+                    </span>
+                </div>
+                <h4 class="producto-admin-nombre">${escapeHtml(p.nombre)}</h4>
+                <div class="producto-admin-precio">
+                    <strong>${precioBs.toLocaleString('es-VE')} Bs</strong>
+                    <span>≈ $${precioUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD</span>
+                </div>
+                <div class="producto-admin-stock-info">
+                    <span><i class="fas fa-cubes" aria-hidden="true"></i> Stock actual</span>
+                    <strong>${stockActual.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${escapeHtml(p.unidad_medida || 'unidad')}</strong>
+                    <span>Stock mínimo</span>
+                    <strong>${stockMinimo.toLocaleString('es-VE', { maximumFractionDigits: 2 })} ${escapeHtml(p.unidad_medida || 'unidad')}</strong>
+                </div>
+                <dl class="producto-admin-detalles">
+                    <div><dt>Marca</dt><dd>${escapeHtml(p.marca || '-')}</dd></div>
+                    <div><dt>Proveedor</dt><dd>${escapeHtml(p.nombre_proveedor || '-')}</dd></div>
+                    <div><dt>Vencimiento</dt><dd>${p.fecha_vencimiento ? escapeHtml(new Date(p.fecha_vencimiento).toLocaleDateString()) : '-'}</dd></div>
+                </dl>
+                <div class="producto-admin-acciones">
+                    <button type="button" class="btn btn-secondary btn-product-edit" data-id="${escapeHtml(p.id)}" aria-label="Editar ${escapeHtml(p.nombre)}">
+                        <i class="fas fa-edit" aria-hidden="true"></i> Editar
+                    </button>
+                    <button type="button" class="btn btn-danger-soft btn-product-delete" data-id="${escapeHtml(p.id)}" aria-label="Eliminar ${escapeHtml(p.nombre)}">
+                        <i class="fas fa-trash" aria-hidden="true"></i> Eliminar
+                    </button>
+                </div>
+            </article>
+        `;
     }).join('');
 
-    // Reasignar eventos de edición/eliminación (igual que antes)
-    document.querySelectorAll('.btn-edit').forEach(btn => {
+    catalogo.querySelectorAll('.producto-admin-card').forEach(card => {
+        const abrirEdicion = () => {
+            const producto = productos.find(p => String(p.id) === card.dataset.productoId);
+            if (producto) mostrarFormularioProducto(producto);
+        };
+        card.addEventListener('click', event => {
+            if (event.target.closest('button')) return;
+            abrirEdicion();
+        });
+        card.addEventListener('keydown', event => {
+            if ((event.key === 'Enter' || event.key === ' ') && event.target === card) {
+                event.preventDefault();
+                abrirEdicion();
+            }
+        });
+    });
+
+    catalogo.querySelectorAll('.btn-product-edit').forEach(btn => {
         btn.addEventListener('click', (e) => {
             const id = btn.getAttribute('data-id');
-            const producto = productos.find(p => p.id == id);
+            const producto = productos.find(p => String(p.id) === id);
             if (producto) mostrarFormularioProducto(producto);
         });
     });
-    document.querySelectorAll('.btn-delete').forEach(btn => {
+    catalogo.querySelectorAll('.btn-product-delete').forEach(btn => {
         btn.addEventListener('click', async (e) => {
             const id = btn.getAttribute('data-id');
             if (confirm('¿Eliminar producto?')) {
@@ -183,7 +255,7 @@ export async function loadProductos() {
     paginadorDiv.innerHTML = paginadorHtml;
 
     // Agregar eventos a los botones de página
-    document.querySelectorAll('.btn-pagina').forEach(btn => {
+    paginadorDiv.querySelectorAll('.btn-pagina').forEach(btn => {
         btn.addEventListener('click', () => {
             const pagina = parseInt(btn.dataset.pagina);
             if (!isNaN(pagina)) cargarProductosFiltrados(pagina);

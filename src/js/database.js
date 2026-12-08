@@ -140,6 +140,14 @@ export async function getTotalesReportes() {
     return await window.electronAPI.getTotalesReportes();
 }
 
+export async function getReporteInventario(filtros) {
+    return await window.electronAPI.getReporteInventario(filtros);
+}
+
+export async function getVentasExportacionCSV() {
+    return await window.electronAPI.getVentasExportacionCSV();
+}
+
 export async function getVentasArchivadas(paginacion) {
     return await window.electronAPI.getVentasArchivadas(paginacion);
 }

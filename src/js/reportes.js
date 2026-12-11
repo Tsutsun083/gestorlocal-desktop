@@ -9,6 +9,8 @@ import {
     getDetallesVentaArchivada
 } from './database.js';
 import { mostrarNotificacion } from './ui.js'; 
+import { formatoMoneda, formatoUSD } from './currency.js';
+import { paymentMethodLabel } from './paymentMethods.js';
 
 const LIMITE_VENTAS_ARCHIVADAS = 50;
 const LIMITE_MOVIMIENTOS = 50;
@@ -130,14 +132,6 @@ function fechaLocalISO(fecha) {
     return new Date(fecha.getTime() - desplazamiento).toISOString().slice(0, 10);
 }
 
-function formatoNumero(valor, decimales = 2) {
-    const numero = Number(valor);
-    return (Number.isFinite(numero) ? numero : 0).toLocaleString('es-VE', {
-        minimumFractionDigits: decimales,
-        maximumFractionDigits: decimales
-    });
-}
-
 function formatoCantidad(valor) {
     const numero = Number(valor);
     return (Number.isFinite(numero) ? numero : 0).toLocaleString('es-VE', {
@@ -152,8 +146,16 @@ function formatoTotalesPorUnidad(totales, propiedad) {
 
 function renderizarResumenInventario(datos) {
     const resumen = datos.resumen;
-    document.getElementById('inv-kpi-valor').textContent = `${formatoNumero(resumen.total_inventario_bs)} Bs.`;
-    document.getElementById('inv-kpi-valor-usd').textContent = `≈ ${formatoNumero(resumen.total_inventario_usd)} USD`;
+    const totales = resumen.total_inventario_por_moneda || [];
+    const valorLocal = totales.length
+        ? totales.map(total => formatoMoneda(total.total, total.moneda)).join(' · ')
+        : formatoMoneda(0, datos.moneda || configuracion.moneda_local);
+    const totalUsd = (datos.inventario || []).reduce(
+        (total, producto) => total + (Number(producto.valor_total_usd) || 0),
+        0
+    );
+    document.getElementById('inv-kpi-valor').textContent = valorLocal;
+    document.getElementById('inv-kpi-valor-usd').textContent = `≈ ${formatoUSD(totalUsd)}`;
     document.getElementById('inv-kpi-entradas').innerHTML = formatoTotalesPorUnidad(resumen.totales_por_unidad, 'entradas');
     document.getElementById('inv-kpi-salidas').innerHTML = formatoTotalesPorUnidad(resumen.totales_por_unidad, 'salidas');
     document.getElementById('inv-kpi-balance').innerHTML = formatoTotalesPorUnidad(resumen.totales_por_unidad, 'balance_neto');
@@ -193,14 +195,21 @@ function renderizarTablaInventario(tbody, productos, categoria, estado) {
         const minimo = Number(producto.stock_minimo) || 0;
         const clase = stock <= 0 || stock <= minimo ? 'stock-bajo' : 'stock-normal';
         const estadoTexto = stock <= 0 ? 'Sin stock' : stock <= minimo ? 'Stock bajo' : 'Normal';
+        const moneda = producto.moneda || configuracion.moneda_local;
+        const referenciaUsd = producto.precio_unitario_usd == null
+            ? ''
+            : `<br><small>≈ ${formatoUSD(producto.precio_unitario_usd)}</small>`;
+        const valorUsd = producto.valor_total_usd == null
+            ? ''
+            : `<br><small>≈ ${formatoUSD(producto.valor_total_usd)}</small>`;
         return `<tr>
             <td>${escaparHTML(producto.nombre || 'Producto')}</td>
             <td>${escaparHTML(producto.categoria_nombre || 'Sin categoría')}</td>
             <td><span class="stock-badge ${clase}">${formatoCantidad(stock)} · ${escaparHTML(producto.unidad)}</span><small class="inventory-stock-state">${estadoTexto}</small></td>
             <td>${formatoCantidad(minimo)}</td>
             <td>${escaparHTML(producto.unidad || 'unidad')}</td>
-            <td>${formatoNumero(producto.precio_unitario_bs)} Bs.<br><small>≈ ${formatoNumero(producto.precio_unitario_usd)} USD</small></td>
-            <td><strong>${formatoNumero(producto.valor_total_bs)} Bs.</strong><br><small>≈ ${formatoNumero(producto.valor_total_usd)} USD</small></td>
+            <td>${formatoMoneda(producto.precio_unitario_local, moneda)}${referenciaUsd}</td>
+            <td><strong>${formatoMoneda(producto.valor_total_local, moneda)}</strong>${valorUsd}</td>
         </tr>`;
     }).join('');
 }
@@ -215,15 +224,17 @@ function renderizarTablaMovimientos(tbody, datos) {
         const referencia = movimiento.referencia_id
             ? `${movimiento.referencia_origen || 'Ref.'} #${movimiento.referencia_id}`
             : '—';
-        const tasa = Number(movimiento.tasa_bcv) > 0 ? Number(movimiento.tasa_bcv) : 0;
-        const precioUSD = movimiento.valor_unitario_usd ?? (tasa ? Number(movimiento.valor_unitario_bs || 0) / tasa : null);
+        const moneda = movimiento.moneda_local || configuracion.moneda_local;
+        const precioUSD = movimiento.valor_unitario_usd == null
+            ? null
+            : Number(movimiento.valor_unitario_usd);
         return `<tr>
             <td>${escaparHTML(new Date(movimiento.fecha).toLocaleString())}</td>
             <td><span class="inventory-movement-type ${movimiento.tipo === 'entrada' ? 'is-entry' : 'is-exit'}">${movimiento.tipo === 'entrada' ? 'Entrada' : 'Salida'}</span></td>
             <td>${escaparHTML(motivo)}</td>
             <td>${escaparHTML(movimiento.producto_nombre || `Producto #${movimiento.producto_id}`)}</td>
             <td>${formatoCantidad(movimiento.cantidad)} ${escaparHTML(movimiento.unidad || 'unidad')}</td>
-            <td>${movimiento.valor_unitario_bs == null ? '—' : `${formatoNumero(movimiento.valor_unitario_bs)} Bs.`}<br><small>${precioUSD == null ? '' : `≈ ${formatoNumero(precioUSD)} USD`}</small></td>
+            <td>${movimiento.valor_unitario_bs == null ? '—' : formatoMoneda(movimiento.valor_unitario_bs, moneda)}<br><small>${precioUSD == null ? '' : `≈ ${formatoUSD(precioUSD)}`}</small></td>
             <td>${escaparHTML(referencia)}</td>
             <td>${escaparHTML(movimiento.observaciones || '—')}</td>
         </tr>`;
@@ -246,18 +257,18 @@ async function exportarReporteInventario(datosActuales, obtenerFiltros) {
             movimientos.push(...pagina.movimientos);
         }
         descargarCSV('inventario', [
-            ['Producto', 'Categoría', 'Stock actual', 'Stock mínimo', 'Unidad', 'Precio unitario Bs.', 'Precio unitario USD', 'Valor total Bs.', 'Valor total USD'],
+            ['Producto', 'Categoría', 'Stock actual', 'Stock mínimo', 'Unidad', 'Moneda', 'Precio unitario local', 'Precio unitario USD', 'Valor total local', 'Valor total USD'],
             ...inventario.map(producto => [
                 producto.nombre, producto.categoria_nombre, producto.stock_actual, producto.stock_minimo,
-                producto.unidad, producto.precio_unitario_bs, producto.precio_unitario_usd,
-                producto.valor_total_bs, producto.valor_total_usd
+                producto.unidad, producto.moneda, producto.precio_unitario_local, producto.precio_unitario_usd,
+                producto.valor_total_local, producto.valor_total_usd
             ])
         ]);
         descargarCSV('movimientos-inventario', [
-            ['Fecha', 'Tipo', 'Motivo', 'Producto', 'Cantidad', 'Unidad', 'Valor unitario Bs.', 'Valor unitario USD', 'Referencia', 'Observaciones'],
+            ['Fecha', 'Tipo', 'Motivo', 'Producto', 'Cantidad', 'Unidad', 'Moneda', 'Valor unitario local', 'Valor unitario USD', 'Referencia', 'Observaciones'],
             ...movimientos.map(movimiento => [
                 movimiento.fecha, movimiento.tipo, movimiento.motivo, movimiento.producto_nombre,
-                movimiento.cantidad, movimiento.unidad, movimiento.valor_unitario_bs,
+                movimiento.cantidad, movimiento.unidad, movimiento.moneda_local, movimiento.valor_unitario_bs,
                 movimiento.valor_unitario_usd, movimiento.referencia_origen && movimiento.referencia_id
                     ? `${movimiento.referencia_origen} #${movimiento.referencia_id}` : '',
                 movimiento.observaciones
@@ -310,19 +321,19 @@ export async function loadReportes() {
                 <div class="card" style="border-left: 5px solid #2563eb;">
                     <div class="card-content">
                         <h3>Ventas Hoy</h3>
-                        <p class="card-value" id="rep-hoy">0.00 $</p>
+                        <p class="card-value" id="rep-hoy">—</p>
                     </div>
                 </div>
                 <div class="card" style="border-left: 5px solid #7c3aed;">
                     <div class="card-content">
                         <h3>Esta Semana</h3>
-                        <p class="card-value" id="rep-semana">0.00 $</p>
+                        <p class="card-value" id="rep-semana">—</p>
                     </div>
                 </div>
                 <div class="card" style="border-left: 5px solid #059669;">
                     <div class="card-content">
                         <h3>Este Mes</h3>
-                        <p class="card-value" id="rep-mes">0.00 $</p>
+                        <p class="card-value" id="rep-mes">—</p>
                     </div>
                 </div>
             </div>
@@ -339,8 +350,8 @@ export async function loadReportes() {
                         <tr>
                             <th>Fecha</th>
                             <th>Método</th>
-                            <th>Total Bs.</th>
-                            <th>Total USD.</th>
+                            <th>Total local</th>
+                            <th>Referencia USD</th>
                             <th>Nombre de cliente</th>
                         </tr>
                     </thead>
@@ -365,7 +376,7 @@ export async function loadReportes() {
                                 <th>Fecha</th>
                                 <th>Cliente</th>
                                 <th>Método</th>
-                                <th>Total Bs.</th>
+                                <th>Total local</th>
                                 <th>Detalle</th>
                             </tr>
                         </thead>
@@ -504,18 +515,20 @@ export async function loadReportes() {
                     mostrarNotificacion('No hay ventas registradas.', 'warning');
                 } else {
                     descargarCSV('reporte-ventas', [
-                        ['Fecha', 'Cliente', 'Método de pago', 'Total USD', 'Total Bs.'],
+                        ['Fecha', 'Cliente', 'Método de pago', 'Moneda', 'Total local', 'Referencia USD'],
                         ...ventas.map(venta => {
-                            const totalBs = Number(venta.total) || 0;
+                            const moneda = venta.moneda_local || 'VES';
+                            const totalLocal = Number(venta.total) || 0;
                             const tasa = Number(venta.tasa_bcv) > 0
                                 ? Number(venta.tasa_bcv)
                                 : Number(configuracion.tasa_bcv) > 0 ? Number(configuracion.tasa_bcv) : 1;
                             return [
                                 venta.fecha,
                                 venta.cliente_nombre || 'Consumidor Final',
-                                venta.metodo_pago || 'N/A',
-                                (totalBs / tasa).toFixed(2),
-                                totalBs.toFixed(2)
+                                venta.metodo_pago ? paymentMethodLabel(venta.metodo_pago) : 'N/A',
+                                moneda,
+                                totalLocal.toFixed(2),
+                                (totalLocal / tasa).toFixed(2)
                             ];
                         })
                     ]);
@@ -578,7 +591,7 @@ function configurarArchivoVentas() {
             celda.innerHTML = detalles.length
                 ? `<ul style="margin: 0; padding-left: 20px;">${detalles.map(detalle =>
                     `<li>${escaparHTML(detalle.producto_nombre || `Producto #${detalle.producto_id || 'eliminado'}`)} — ` +
-                    `${Number(detalle.cantidad).toLocaleString('es-VE')} × ${Number(detalle.precio_unitario).toFixed(2)} Bs.</li>`
+                    `${Number(detalle.cantidad).toLocaleString('es-VE')} × ${formatoMoneda(detalle.precio_unitario, detalle.venta_moneda_local || 'VES')}</li>`
                 ).join('')}</ul>`
                 : 'Esta venta no tiene detalles archivados.';
             filaDetalle.appendChild(celda);
@@ -607,8 +620,8 @@ function configurarArchivoVentas() {
                     <tr>
                         <td>${escaparHTML(new Date(venta.fecha).toLocaleString())}</td>
                         <td>${escaparHTML(venta.cliente_nombre || 'Consumidor Final')}</td>
-                        <td>${escaparHTML(venta.metodo_pago || 'N/A')}</td>
-                        <td>${Number(venta.total || 0).toFixed(2)} Bs.</td>
+                        <td>${escaparHTML(paymentMethodLabel(venta.metodo_pago))}</td>
+                        <td>${formatoMoneda(venta.total, venta.moneda_local || 'VES')}</td>
                         <td><button class="btn btn-secondary" data-venta-archivada="${Number(venta.id)}">Ver detalle</button></td>
                     </tr>
                 `).join('');
@@ -642,9 +655,17 @@ function escaparHTML(valor) {
 async function actualizarCifrasReporte() {
     try {
         const totales = await getTotalesReportes();
-        document.getElementById('rep-hoy').innerText = `${totales.hoy.toFixed(2)} $`;
-        document.getElementById('rep-semana').innerText = `${totales.semana.toFixed(2)} $`;
-        document.getElementById('rep-mes').innerText = `${totales.mes.toFixed(2)} $`;
+        const describir = (valorActivo, grupos) => {
+            const monedaActiva = totales.moneda || configuracion.moneda_local;
+            const principal = formatoMoneda(valorActivo || 0, monedaActiva);
+            const otros = (grupos || [])
+                .filter(grupo => grupo.moneda !== monedaActiva && Number(grupo.total) > 0)
+                .map(grupo => formatoMoneda(grupo.total, grupo.moneda));
+            return otros.length ? `${principal}<br><small>Otros: ${otros.join(' · ')}</small>` : principal;
+        };
+        document.getElementById('rep-hoy').innerHTML = describir(totales.hoy, totales.porMoneda?.hoy);
+        document.getElementById('rep-semana').innerHTML = describir(totales.semana, totales.porMoneda?.semana);
+        document.getElementById('rep-mes').innerHTML = describir(totales.mes, totales.porMoneda?.mes);
     } catch (err) {
         console.error("Error cargando totales:", err);
     }
@@ -661,15 +682,18 @@ async function renderizarTablaHistorial() {
         }
 
         tbody.innerHTML = ventas.map(v => {
-            const tasaVenta = v.tasa_bcv || configuracion.tasa_bcv;
-            const montoUSD = v.total / tasaVenta;
+            const moneda = v.moneda_local || 'VES';
+            const tasaVenta = Number(v.tasa_bcv) > 0
+                ? Number(v.tasa_bcv)
+                : Number(configuracion.tasa_bcv) > 0 ? Number(configuracion.tasa_bcv) : 1;
+            const montoUSD = (Number(v.total) || 0) / tasaVenta;
             
             return `
                 <tr>
                     <td>${new Date(v.fecha).toLocaleString()}</td>
-                    <td><span class="stock-badge stock-normal">${v.metodo_pago}</span></td>
-                    <td style="font-weight: bold; color: #059669;">${v.total.toFixed(2)} Bs.</td>
-                    <td style="color: #64748b;">${montoUSD.toLocaleString('es-VE', {minimumFractionDigits: 2, maximumFractionDigits: 2})} $</td>
+                    <td><span class="stock-badge stock-normal">${escaparHTML(paymentMethodLabel(v.metodo_pago))}</span></td>
+                    <td style="font-weight: bold; color: #059669;">${formatoMoneda(v.total, moneda)}</td>
+                    <td style="color: #64748b;">≈ ${formatoUSD(montoUSD)}</td>
                     <td>${v.cliente_nombre || 'Consumidor Final'}</td>
                 </tr>
             `;

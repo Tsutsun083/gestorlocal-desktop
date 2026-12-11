@@ -1,8 +1,9 @@
 // config.js - Módulo de configuración (UNIFICADO)
 
 import { configuracion, setConfiguracion } from './state.js';
-import { getConfiguracion, updateTasaBCV, updateConfig, getVersions, getLicenseStatus } from './database.js';
-import { mostrarNotificacion } from './ui.js';
+import { getConfiguracion, updateConfig, updateMonedaLocal, getImpactoCambioMoneda, getVersions, getLicenseStatus } from './database.js';
+import { formatoMoneda } from './currency.js';
+import { mostrarNotificacion, solicitarTasaCambio } from './ui.js';
 
 const BACKUPS_POR_PAGINA = 5;
 const MAX_FOTO_NEGOCIO_BYTES = 4 * 1024 * 1024;
@@ -50,6 +51,8 @@ export async function loadConfig() {
     const nombreNegocio = config.nombre_negocio || 'Mi Negocio';
     const rif = config.rif || '';
     const pagoMovilInfo = config.pago_movil_info || '';
+    const monedaLocal = config.moneda_local || 'VES';
+    const tasaActual = Number(config.tasa_bcv_actual ?? config.tasa_bcv ?? 0) || 0;
     fotoNegocioActual = config.foto_negocio || '';
     fotoNegocioPendiente = undefined;
     const tema = config.tema || 'claro';
@@ -171,6 +174,32 @@ export async function loadConfig() {
                 </article>
             </section>
 
+            <section class="config-card" aria-labelledby="config-moneda-title">
+                <header class="config-card-header">
+                    <span class="config-card-icon" aria-hidden="true"><i class="fas fa-coins"></i></span>
+                    <div>
+                        <h3 id="config-moneda-title">Moneda local y tasa de cambio</h3>
+                        <p>USD es la referencia interna; la moneda local es la que se usa para vender y cobrar.</p>
+                    </div>
+                </header>
+                <div class="config-fields">
+                    <div class="form-group">
+                        <label for="config-moneda-local">Moneda local</label>
+                        <select id="config-moneda-local" class="form-control">
+                            <option value="VES" ${monedaLocal === 'VES' ? 'selected' : ''}>VES · Bolívar</option>
+                            <option value="ARS" ${monedaLocal === 'ARS' ? 'selected' : ''}>ARS · Peso argentino</option>
+                        </select>
+                        <small class="config-help">
+                            Tasa actual: <strong>${tasaActual.toFixed(2)} ${monedaLocal}/USD</strong>.
+                            Las ventas y deudas ya registradas conservan su moneda y su tasa histórica.
+                        </small>
+                    </div>
+                </div>
+                <button class="btn btn-primary" id="btn-cambiar-moneda">
+                    <i class="fas fa-exchange-alt" aria-hidden="true"></i> Cambiar moneda local
+                </button>
+            </section>
+
             <section class="config-card config-trial-card" aria-labelledby="config-trial-title">
                 <header class="config-card-header">
                     <span class="config-card-icon config-trial-icon" aria-hidden="true"><i class="fas fa-hourglass-half"></i></span>
@@ -263,6 +292,7 @@ export async function loadConfig() {
     document.getElementById('btn-guardar-negocio').addEventListener('click', guardarDatosNegocio);
     document.getElementById('btn-guardar-apariencia').addEventListener('click', guardarApariencia);
     document.getElementById('btn-backup-manual').addEventListener('click', crearBackupManual);
+    document.getElementById('btn-cambiar-moneda').addEventListener('click', cambiarMonedaLocal);
 
     const colorInput = document.getElementById('config-color-primario');
     const colorValue = document.getElementById('config-color-value');
@@ -579,14 +609,76 @@ async function guardarDatosNegocio() {
     mostrarNotificacion('Datos del negocio actualizados');
 }
 
-async function actualizarTasa() {
-    const nuevaTasa = parseFloat(document.getElementById('nueva-tasa').value);
-    if (isNaN(nuevaTasa) || nuevaTasa <= 0) return mostrarNotificacion('Tasa inválida', 'error');
-    await updateTasaBCV(nuevaTasa);
-    setConfiguracion({ ...configuracion, tasa_bcv: nuevaTasa });
-    document.getElementById('tasa-actual').textContent = nuevaTasa.toFixed(2) + ' Bs/$';
-    document.getElementById('nueva-tasa').value = '';
-    mostrarNotificacion('Tasa actualizada');
+function describirImpacto(etiqueta, grupos, conTotal = false) {
+    if (!Array.isArray(grupos) || grupos.length === 0) {
+        return `${etiqueta}: sin registros en otra moneda`;
+    }
+    return grupos.map(grupo => {
+        const total = conTotal ? ` (${formatoMoneda(grupo.total, grupo.moneda)})` : '';
+        return `${etiqueta} en ${grupo.moneda}: ${grupo.cantidad}${total}`;
+    }).join('\n');
+}
+
+async function cambiarMonedaLocal() {
+    const select = document.getElementById('config-moneda-local');
+    const nueva = select.value;
+    const actual = configuracion.moneda_local || 'VES';
+    if (nueva === actual) {
+        mostrarNotificacion(`La moneda local ya es ${actual}`, 'info');
+        return;
+    }
+
+    let impacto;
+    try {
+        impacto = await getImpactoCambioMoneda(nueva);
+    } catch (error) {
+        console.error('No se pudo calcular el impacto del cambio de moneda:', error);
+        mostrarNotificacion(error.message || 'No se pudo calcular el impacto del cambio.', 'error');
+        select.value = actual;
+        return;
+    }
+
+    const mensaje = [
+        `¿Cambiar la moneda local de ${actual} a ${nueva}?`,
+        '',
+        'Estos registros conservarán su moneda y su tasa histórica, sin convertirse:',
+        `• ${describirImpacto('Ventas activas', impacto.ventas, true)}`,
+        `• ${describirImpacto('Ventas archivadas', impacto.archivadas, true)}`,
+        `• ${describirImpacto('Deudas pendientes', impacto.deudas, true)}`,
+        `• ${describirImpacto('Productos con precio fijo', impacto.productosFijos)}`,
+        `• ${describirImpacto('Movimientos de inventario', impacto.movimientos)}`,
+        '',
+        'Los productos con precio fijo en otra moneda quedarán bloqueados para venta hasta que los revises.',
+        '',
+        `A continuación se pedirá la tasa de cambio para ${nueva} (${nueva} por USD).`,
+        'La tasa actual no se reutiliza, porque corresponde a otra moneda.',
+        '',
+        '¿Continuar?'
+    ].join('\n');
+
+    if (!confirm(mensaje)) {
+        select.value = actual;
+        return;
+    }
+
+    const nuevaTasa = await solicitarTasaCambio(nueva);
+    if (nuevaTasa === null) {
+        select.value = actual;
+        mostrarNotificacion(`Cambio cancelado: falta la tasa de ${nueva}`, 'info');
+        return;
+    }
+
+    try {
+        await updateMonedaLocal(nueva, nuevaTasa);
+        setConfiguracion({ ...configuracion, moneda_local: nueva, tasa_bcv: nuevaTasa });
+        document.dispatchEvent(new CustomEvent('gestogo:moneda-cambiada', { detail: { moneda: nueva } }));
+        mostrarNotificacion(`Moneda local actualizada a ${nueva} con tasa ${nuevaTasa} ${nueva}/USD`);
+        await loadConfig();
+    } catch (error) {
+        console.error('No se pudo cambiar la moneda local:', error);
+        mostrarNotificacion(error.message || 'No se pudo cambiar la moneda local.', 'error');
+        select.value = actual;
+    }
 }
 
 async function guardarApariencia() {
@@ -604,7 +696,7 @@ async function crearBackupManual() {
         mostrarNotificacion('Backup creado correctamente');
         loadConfig(); // recargar página para actualizar lista
     } else {
-        mostrarNotificacion('Error al crear backup', 'error');
+        mostrarNotificacion(resultado.error || 'Error al crear backup', 'error');
     }
 }
 
@@ -612,10 +704,10 @@ async function restaurarBackup(ruta) {
     if (confirm('¿Restaurar este backup? Se perderán los cambios actuales.')) {
         const resultado = await window.electronAPI.restaurarBackup(ruta);
         if (resultado.success) {
-            mostrarNotificacion('Backup restaurado. La aplicación se cerrará.');
+            mostrarNotificacion(resultado.warning || 'Backup restaurado. La aplicación se cerrará.', resultado.warning ? 'error' : 'success');
             setTimeout(() => window.electronAPI.closeWindow(), 2000);
         } else {
-            mostrarNotificacion('Error al restaurar', 'error');
+            mostrarNotificacion(resultado.error || 'Error al restaurar', 'error');
         }
     }
 }
@@ -691,7 +783,7 @@ export function aplicarTemaYColor(tema, colorPrimario) {
             background-color: var(--sidebar-bg);
             border-right-color: var(--border-color);
         }
-        .sidebar .logo, .sidebar .user-info {
+        .sidebar .user-info {
             color: var(--sidebar-text);
         }
         .nav-item {

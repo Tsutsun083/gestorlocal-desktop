@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     initDatabase: () => ipcRenderer.invoke('init-database'),
     getConfiguracion: () => ipcRenderer.invoke('get-configuracion'),
     updateTasaBCV: (tasa) => ipcRenderer.invoke('update-tasa-bcv', tasa),
+    updateMonedaLocal: (moneda, tasa) => ipcRenderer.invoke('update-moneda-local', moneda, tasa),
+    getImpactoCambioMoneda: (moneda) => ipcRenderer.invoke('get-impacto-cambio-moneda', moneda),
     getCategorias: () => ipcRenderer.invoke('get-categorias'),
     getProductos: () => ipcRenderer.invoke('get-productos'),
     realizarBackup: () => ipcRenderer.invoke('realizar-backup'),
@@ -71,4 +73,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getVersions: () => ipcRenderer.invoke('get-versions'),
     getLicenseStatus: () => ipcRenderer.invoke('get-license-status'),
     activateLicense: (datos) => ipcRenderer.invoke('activate-license', datos),
+
+    // Documentos legales
+    getLegalDocuments: () => ipcRenderer.invoke('get-legal-documents'),
+    acceptLegalConsent: (version) => ipcRenderer.invoke('accept-legal-consent', version),
+    rejectLegalConsent: () => ipcRenderer.invoke('reject-legal-consent'),
 });

@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/x-icon" href="src/assets/gestogo_favicon.ico">
+    <title>GestoGo — Documentos legales</title>
+    <link rel="stylesheet" href="src/css/main.css">
+    <style>
+        .legal-page {
+            display: grid;
+            min-height: calc(100vh - 48px);
+            place-items: center;
+            padding: 24px;
+            background: var(--bg-color, #f8fafc);
+            color: var(--text-color, #1e293b);
+        }
+        .legal-card {
+            display: flex;
+            flex-direction: column;
+            width: min(100%, 780px);
+            max-height: calc(100vh - 96px);
+            padding: 26px 28px;
+            border: 1px solid var(--border-color, #e2e8f0);
+            border-radius: 16px;
+            background: var(--surface-color, #fff);
+            box-shadow: 0 16px 48px rgba(15, 23, 42, .12);
+        }
+        .legal-header {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            margin-bottom: 6px;
+        }
+        .legal-header img {
+            width: 48px;
+            height: 48px;
+            border-radius: 12px;
+        }
+        .legal-header h1 {
+            margin: 0;
+            font-size: 1.45rem;
+        }
+        .legal-intro {
+            margin: 0 0 16px;
+            color: var(--text-muted, #64748b);
+        }
+        .legal-tabs {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 14px;
+            border-bottom: 1px solid var(--border-color, #e2e8f0);
+            padding-bottom: 10px;
+        }
+        .legal-tab {
+            border: 1px solid transparent;
+            border-radius: 8px;
+            padding: 8px 12px;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+        .legal-tab:hover {
+            background: var(--bg-color, #f1f5f9);
+        }
+        .legal-tab[aria-selected="true"] {
+            border-color: var(--color-primario, #2563eb);
+            background: color-mix(in srgb, var(--color-primario, #2563eb) 10%, transparent);
+            color: var(--color-primario, #2563eb);
+            font-weight: 600;
+        }
+        .legal-content {
+            flex: 1;
+            min-height: 180px;
+            overflow-y: auto;
+            padding: 14px 16px;
+            border: 1px solid var(--border-color, #e2e8f0);
+            border-radius: 10px;
+            background: var(--bg-color, #f8fafc);
+            white-space: pre-wrap;
+            line-height: 1.55;
+            font-size: .92rem;
+        }
+        .legal-content h2 {
+            margin-top: 0;
+            font-size: 1.05rem;
+        }
+        .legal-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 18px;
+        }
+        .legal-actions .btn {
+            min-width: 120px;
+        }
+        .btn-danger {
+            border: 1px solid #dc2626;
+            background: #fff;
+            color: #dc2626;
+        }
+        .btn-danger:hover {
+            background: #fef2f2;
+        }
+        .legal-message {
+            min-height: 22px;
+            margin: 10px 0 0;
+            color: #b91c1c;
+            font-size: .9rem;
+        }
+        .legal-version {
+            margin: 10px 0 0;
+            color: var(--text-muted, #94a3b8);
+            font-size: .78rem;
+        }
+        @media (max-width: 640px) {
+            .legal-card { padding: 20px; }
+            .legal-actions { flex-direction: column-reverse; }
+            .legal-actions .btn { width: 100%; }
+        }
+    </style>
+</head>
+<body>
+    <div class="title-bar">
+        <div class="window-controls">
+            <button class="min-btn" type="button" onclick="window.electronAPI.minimizeWindow()" aria-label="Minimizar">−</button>
+            <button class="max-btn" type="button" onclick="window.electronAPI.maximizeWindow()" aria-label="Maximizar">□</button>
+            <button class="close-btn" type="button" onclick="window.electronAPI.closeWindow()" aria-label="Cerrar">×</button>
+        </div>
+        <div class="title">GestoGo</div>
+    </div>
+    <main class="legal-page">
+        <section class="legal-card" aria-labelledby="legal-title">
+            <div class="legal-header">
+                <img src="src/assets/gestogo_favicon.ico" alt="">
+                <div>
+                    <h1 id="legal-title">Antes de continuar</h1>
+                    <p class="legal-intro">Lee y acepta los siguientes documentos para usar GestoGo.</p>
+                </div>
+            </div>
+
+            <div class="legal-tabs" role="tablist" aria-label="Documentos legales" id="legal-tabs"></div>
+
+            <section class="legal-content" id="legal-content" role="tabpanel" tabindex="0" aria-labelledby="legal-title">
+                Cargando documentos...
+            </section>
+
+            <p class="legal-message" id="legal-message" role="alert" aria-live="polite"></p>
+
+            <div class="legal-actions">
+                <button class="btn btn-danger" id="btn-rechazar" type="button">Rechazar</button>
+                <button class="btn btn-primary" id="btn-aceptar" type="button" disabled>Aceptar y continuar</button>
+            </div>
+            <p class="legal-version" id="legal-version"></p>
+        </section>
+    </main>
+    <script type="module" src="src/js/legal.js"></script>
+</body>
+</html>

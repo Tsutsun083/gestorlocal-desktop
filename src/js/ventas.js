@@ -5,7 +5,9 @@ import {
     categorias, clienteSeleccionado, setClienteSeleccionado
 } from './state.js';
 import { getProductos, getCategorias, registrarVenta, getClientes } from './database.js';
+import { formatoMoneda, formatoUSD, monedaDeProducto } from './currency.js';
 import { crearModal, mostrarNotificacion } from './ui.js';
+import { getPaymentMethods, isPaymentMethodAvailable, paymentMethodLabel } from './paymentMethods.js';
 
 // ============================================
 // CARGA INICIAL
@@ -20,7 +22,7 @@ async function cargarProductosVentas() {
 export function loadVentas() {
     const content = document.getElementById('page-content');
     if (!content) return;
-    metodoPagoSeleccionado = 'efectivo';
+    metodoPagoSeleccionado = getPaymentMethods(configuracion.moneda_local)[0]?.value || 'efectivo';
     categoriaActiva = 'all';
     terminoBusquedaActual = '';
     productosBusquedaFTS = null;
@@ -79,21 +81,14 @@ export function loadVentas() {
                 <section class="ventas-cobro">
                     <div class="metodos-pago">
                         <h3>Método de pago</h3>
-                        <div id="metodos-pago" class="ventas-metodos-grid" role="group" aria-label="Método de pago">
-                            <button type="button" class="btn-pay-method active" data-method="efectivo" aria-pressed="true"><i class="fas fa-money-bill-wave" aria-hidden="true"></i><span>Efectivo</span></button>
-                            <button type="button" class="btn-pay-method" data-method="pagomovil" aria-pressed="false"><i class="fas fa-mobile-alt" aria-hidden="true"></i><span>Pago Móvil</span></button>
-                            <button type="button" class="btn-pay-method" data-method="tarjeta" aria-pressed="false"><i class="fas fa-credit-card" aria-hidden="true"></i><span>Tarjeta</span></button>
-                            <button type="button" class="btn-pay-method" data-method="biopago" aria-pressed="false"><i class="fas fa-fingerprint" aria-hidden="true"></i><span>Biopago</span></button>
-                            <button type="button" class="btn-pay-method" data-method="mixto" aria-pressed="false"><i class="fas fa-random" aria-hidden="true"></i><span>Mixto</span></button>
-                            <button type="button" class="btn-pay-method" data-method="credito" aria-pressed="false"><i class="fas fa-hand-holding-usd" aria-hidden="true"></i><span>Crédito</span></button>
-                        </div>
+                        <div id="metodos-pago" class="ventas-metodos-grid" role="group" aria-label="Método de pago"></div>
                     </div>
                     <div class="carrito-total">
                         <div>
                             <span>Total a cobrar</span>
-                            <small id="total-referencia-usd">≈ $0.00 USD</small>
+                            <small id="total-referencia-usd">≈ ${formatoUSD(0)}</small>
                         </div>
-                        <strong id="total-venta" class="total-valor">0 Bs</strong>
+                        <strong id="total-venta" class="total-valor">${formatoMoneda(0, configuracion.moneda_local)}</strong>
                     </div>
                     <div class="acciones-venta">
                         <button class="btn btn-danger-soft" id="cancelar-venta"><i class="fas fa-times" aria-hidden="true"></i> Cancelar</button>
@@ -106,6 +101,7 @@ export function loadVentas() {
 
     setupBuscadorVentas();
     setupFiltrosCategorias();
+    renderizarMetodosPago();
     setupMetodosPago();
     setupControlesCarrito();
     setupFinalizarVenta();
@@ -147,16 +143,14 @@ function escaparHTML(valor) {
     })[caracter]);
 }
 
-function formatoBs(valor) {
-    return `${Number(valor || 0).toLocaleString('es-VE', { maximumFractionDigits: 2 })} Bs`;
+function formatoBs(valor, moneda = configuracion.moneda_local) {
+    return formatoMoneda(valor, moneda);
 }
 
-function formatoUsd(valorBs) {
-    const tasa = Number(configuracion.tasa_bcv) || 50;
-    return `≈ $${(Number(valorBs || 0) / tasa).toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
-    })} USD`;
+function formatoUsd(valorLocal, moneda = configuracion.moneda_local) {
+    const tasa = Number(configuracion.tasa_bcv) || 0;
+    if (tasa <= 0 || moneda !== configuracion.moneda_local) return '';
+    return `≈ ${formatoUSD(Number(valorLocal || 0) / tasa)}`;
 }
 
 async function cargarCatalogoInicial() {
@@ -320,15 +314,20 @@ function renderizarProductos(productos) {
     }
 
     resultadosDiv.innerHTML = productos.map(producto => {
-        const precioBs = calcularPrecioBs(producto);
+        const precioLocal = calcularPrecioBs(producto);
+        const monedaPrecio = monedaDeProducto(producto, configuracion.moneda_local);
+        const precioBloqueado = !producto.usar_calculo_automatico && monedaPrecio !== configuracion.moneda_local;
+        const referenciaPrecio = precioBloqueado
+            ? `Precio fijo en ${monedaPrecio}; moneda activa ${configuracion.moneda_local}`
+            : formatoUsd(precioLocal, monedaPrecio);
         const stock = Number(producto.stock_actual) || 0;
         const stockClass = stock <= (Number(producto.stock_minimo) || 5) ? 'stock-bajo' : 'stock-normal';
         return `
             <button type="button" class="producto-venta-card" data-producto-id="${escaparHTML(producto.id)}">
                 <span class="producto-categoria">${escaparHTML(producto.categoria_nombre || 'Sin categoría')}</span>
                 <span class="producto-nombre">${escaparHTML(producto.nombre)}</span>
-                <span class="producto-precio">${formatoBs(precioBs)}</span>
-                <span class="producto-usd">${formatoUsd(precioBs)}</span>
+                <span class="producto-precio">${formatoBs(precioLocal, monedaPrecio)}</span>
+                <span class="producto-usd">${escaparHTML(referenciaPrecio)}</span>
                 <span class="producto-stock ${stockClass}">
                     <i class="fas fa-cubes" aria-hidden="true"></i> Stock: ${stock.toLocaleString('es-VE', { maximumFractionDigits: 2 })} ${escaparHTML(producto.unidad_medida || 'unidad')}
                 </span>
@@ -347,18 +346,28 @@ function seleccionarProducto(producto) {
         return;
     }
 
+    const monedaActiva = configuracion.moneda_local || 'VES';
+    const monedaPrecio = monedaDeProducto(producto, monedaActiva);
+    if (!producto.usar_calculo_automatico && monedaPrecio !== monedaActiva) {
+        mostrarNotificacion(
+            `El precio fijo de ${producto.nombre} está expresado en ${monedaPrecio}; ` +
+            `la moneda activa es ${monedaActiva}. Revisa el producto antes de venderlo.`,
+            'error'
+        );
+        return;
+    }
     const precioBs = calcularPrecioBs(producto);
     const unidad = producto.unidad_medida || 'unidad';
     const unidadSegura = escaparHTML(unidad);
 
     const contenido = `
-        <p>Precio: ${formatoBs(precioBs)}/${unidadSegura}</p>
+        <p>Precio: ${formatoBs(precioBs, monedaActiva)}/${unidadSegura}</p>
         
         <div style="margin-bottom: 15px;">
             <label style="display: block; margin-bottom: 5px;">Modo de ingreso:</label>
             <select id="modo-ingreso" class="form-control">
                 <option value="cantidad">Por cantidad (${unidadSegura})</option>
-                <option value="monto">Por monto (Bs)</option>
+                <option value="monto">Por monto (${monedaActiva})</option>
             </select>
         </div>
         
@@ -368,13 +377,13 @@ function seleccionarProducto(producto) {
                 <input type="number" id="cantidad-venta" step="0.01" min="0.01" value="1" class="form-control">
             </div>
             <div style="margin: 10px 0; text-align: center; font-weight: bold;">
-                Total: <span id="total-preview-cantidad">${precioBs} Bs</span>
+                Total: <span id="total-preview-cantidad">${formatoBs(precioBs, monedaActiva)}</span>
             </div>
         </div>
         
         <div id="input-monto" style="display: none;">
             <div class="form-group">
-                <label>Monto (Bs):</label>
+                <label>Monto (${monedaActiva}):</label>
                 <input type="number" id="monto-venta" step="100" min="100" value="${precioBs}" class="form-control">
             </div>
             <div style="margin: 10px 0; text-align: center; font-weight: bold;">
@@ -413,7 +422,7 @@ function seleccionarProducto(producto) {
 
     function actualizarPreviewCantidad() {
         const cant = parseFloat(inputCantidad.value) || 0;
-        totalPreviewCantidad.textContent = (precioBs * cant).toFixed(0) + ' Bs';
+        totalPreviewCantidad.textContent = formatoBs(precioBs * cant, monedaActiva);
     }
 
     function actualizarPreviewMonto() {
@@ -466,9 +475,10 @@ function seleccionarProducto(producto) {
                 precio_unitario: precioBs,
                 subtotal: monto,
                 tipo_ingreso: tipoIngreso,
+                moneda: monedaActiva,
                 detalle: tipoIngreso === 'cantidad' 
                     ? `${cantidad.toFixed(3)} ${unidad}`
-                    : `Bs ${monto.toFixed(0)} (${cantidad.toFixed(3)} ${unidad})`
+                    : `${formatoBs(monto, monedaActiva)} (${cantidad.toFixed(3)} ${unidad})`
             }
         ];
         setCarritoVentas(nuevoCarrito);
@@ -492,14 +502,16 @@ export function actualizarCarritoUI() {
 
     if (carritoVentas.length === 0) {
         container.innerHTML = '<div class="carrito-vacio"><i class="fas fa-shopping-basket" aria-hidden="true"></i><span>El ticket está vacío. Agrega productos desde el catálogo.</span></div>';
-        if (totalSpan) totalSpan.textContent = '0 Bs';
-        if (referenciaUsd) referenciaUsd.textContent = formatoUsd(0);
+        if (totalSpan) totalSpan.textContent = formatoMoneda(0, configuracion.moneda_local);
+        if (referenciaUsd) referenciaUsd.textContent = `≈ ${formatoUSD(0)}`;
         return;
     }
 
+    const monedaCarrito = carritoVentas[0]?.moneda || configuracion.moneda_local;
     let total = 0;
     container.innerHTML = carritoVentas.map((item, index) => {
         total += item.subtotal;
+        const monedaItem = item.moneda || monedaCarrito;
         return `
             <article class="carrito-item">
                 <div class="carrito-item-info">
@@ -512,8 +524,8 @@ export function actualizarCarritoUI() {
                     <button type="button" class="btn-qty" data-action="increase" data-index="${index}" aria-label="Aumentar cantidad de ${escaparHTML(item.nombre)}">+</button>
                 </div>
                 <div class="carrito-item-precio">
-                    <strong>${formatoBs(item.subtotal)}</strong>
-                    <small>${formatoUsd(item.subtotal)}</small>
+                    <strong>${formatoBs(item.subtotal, monedaItem)}</strong>
+                    <small>${formatoUsd(item.subtotal, monedaItem)}</small>
                 </div>
                 <button type="button" class="btn-action-icon btn-eliminar" data-action="remove" data-index="${index}" aria-label="Eliminar ${escaparHTML(item.nombre)}" title="Eliminar producto">
                     <i class="fas fa-trash-alt" aria-hidden="true"></i>
@@ -522,8 +534,8 @@ export function actualizarCarritoUI() {
         `;
     }).join('');
 
-    if (totalSpan) totalSpan.textContent = formatoBs(total);
-    if (referenciaUsd) referenciaUsd.textContent = formatoUsd(total);
+    if (totalSpan) totalSpan.textContent = formatoBs(total, monedaCarrito);
+    if (referenciaUsd) referenciaUsd.textContent = formatoUsd(total, monedaCarrito);
 }
 
 function setupControlesCarrito() {
@@ -589,7 +601,7 @@ async function ajustarCantidadCarrito(index, direccion) {
 
     const subtotal = Number((Number(item.precio_unitario) * nuevaCantidad).toFixed(2));
     const detalle = item.tipo_ingreso === 'monto'
-        ? `Bs ${subtotal.toFixed(2)} (${nuevaCantidad.toFixed(3)} ${item.unidad})`
+        ? `${formatoBs(subtotal, item.moneda || configuracion.moneda_local)} (${nuevaCantidad.toFixed(3)} ${item.unidad})`
         : `${nuevaCantidad.toFixed(3)} ${item.unidad}`;
     setCarritoVentas(carritoVentas.map((actual, itemIndex) =>
         itemIndex === index ? { ...actual, cantidad: nuevaCantidad, subtotal, detalle } : actual
@@ -600,6 +612,28 @@ async function ajustarCantidadCarrito(index, direccion) {
 window.eliminarDelCarrito = function(index) {
     eliminarItemCarrito(index);
 };
+
+function renderizarMetodosPago() {
+    const container = document.getElementById('metodos-pago');
+    if (!container) return;
+
+    const metodos = getPaymentMethods(configuracion.moneda_local);
+    if (!isPaymentMethodAvailable(configuracion.moneda_local, metodoPagoSeleccionado)) {
+        metodoPagoSeleccionado = metodos[0]?.value || 'efectivo';
+    }
+
+    container.innerHTML = metodos.map(metodo => {
+        const activo = metodo.value === metodoPagoSeleccionado;
+        return `<button type="button" class="btn-pay-method${activo ? ' active' : ''}" data-method="${metodo.value}" aria-pressed="${activo}"><i class="fas ${metodo.icon}" aria-hidden="true"></i><span>${metodo.label}</span></button>`;
+    }).join('');
+}
+
+document.addEventListener('gestogo:moneda-cambiada', () => {
+    // Solo actúa si la vista de ventas está montada en este momento.
+    if (document.getElementById('metodos-pago')) {
+        renderizarMetodosPago();
+    }
+});
 
 function setupMetodosPago() {
     const container = document.getElementById('metodos-pago');
@@ -649,6 +683,19 @@ function setupFinalizarVenta() {
             return;
         }
 
+        const monedaActiva = configuracion.moneda_local || 'VES';
+        const itemDeOtraMoneda = carritoVentas.find(item =>
+            (item.moneda || monedaActiva) !== monedaActiva
+        );
+        if (itemDeOtraMoneda) {
+            mostrarNotificacion(
+                `El carrito tiene precios en ${itemDeOtraMoneda.moneda} y la moneda activa es ${monedaActiva}. ` +
+                'Vacía el carrito o vuelve a agregar los productos antes de registrar la venta.',
+                'error'
+            );
+            return;
+        }
+
         const metodoPago = metodoPagoSeleccionado;
         if (metodoPago === 'credito' && !clienteSeleccionado.id) {
             return mostrarNotificacion('¡ATENCION! Para vender a crédito tienes que asignar a un cliente registrado, no puedes fiarle al Consumidor Final.', 'error');
@@ -657,10 +704,10 @@ function setupFinalizarVenta() {
         const total = carritoVentas.reduce((sum, item) => sum + item.subtotal, 0);
 
         const resumen = carritoVentas.map(item =>
-            `${item.nombre} - ${item.detalle} = ${item.subtotal.toLocaleString()} Bs`
+            `${item.nombre} - ${item.detalle} = ${formatoBs(item.subtotal, item.moneda || configuracion.moneda_local)}`
         ).join('\n');
 
-        if (!confirm(`¿Registrar venta?\n\n${resumen}\n\nTOTAL: ${total.toLocaleString()} Bs\nMétodo: ${metodoPago}`)) {
+        if (!confirm(`¿Registrar venta?\n\n${resumen}\n\nTOTAL: ${formatoBs(total, configuracion.moneda_local)}\nMétodo: ${paymentMethodLabel(metodoPago)}`)) {
             return;
         }
 

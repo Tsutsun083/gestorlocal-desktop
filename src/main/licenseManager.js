@@ -2,6 +2,8 @@ const crypto = require('crypto');
 const { TRIAL_DURATION_MS } = require('./trialManager');
 
 const LICENSE_TOKEN_PREFIX = 'GL1';
+// Identificador interno histórico de la licencia. Cambiarlo invalidaría los
+// tokens ya emitidos; la marca visible de la aplicación es independiente.
 const LICENSE_PRODUCT = 'gestorlocal';
 const MAX_LICENSE_TOKEN_LENGTH = 4096;
 const MAX_FUTURE_ISSUANCE_SKEW_MS = 5 * 60 * 1000;
@@ -45,6 +47,8 @@ function crearHuellaEquipo({ uuidSistema } = {}) {
   const uuid = normalizarUuidSistema(uuidSistema);
   if (!uuid) return null;
 
+  // Esta cadena forma parte de la huella HWID y debe permanecer estable para
+  // que las licencias ya emitidas sigan siendo válidas.
   const datosCanonicos = `GESTORLOCAL-HWID-UUID-V2\nUUID=${uuid}`;
   const hash = crypto.createHash('sha256').update(datosCanonicos, 'utf8').digest('hex').toUpperCase();
   return `GL1-${hash}`;

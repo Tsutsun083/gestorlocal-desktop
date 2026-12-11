@@ -80,23 +80,10 @@ body {
     z-index: 20;
 }
 
-.logo {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 0 20px 30px;
-    font-size: 20px;
-    font-weight: 700;
-    color: #2563eb;
-}
-
-.logo i {
-    font-size: 24px;
-}
-
 .nav-menu {
     list-style: none;
     flex: 1;
+    min-height: 0;
 }
 
 .nav-item {
@@ -127,14 +114,15 @@ body {
 
 .user-info {
     width: 100%;
-    padding: 16px 14px;
+    min-width: 0;
+    padding: 10px;
     border: 0;
-    border-top: 1px solid var(--border-color, #e2e8f0);
+    border-radius: 10px;
     background: transparent;
     color: var(--sidebar-text, #334155);
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     text-align: left;
     cursor: pointer;
     transition: background-color 0.18s ease;
@@ -142,7 +130,8 @@ body {
 
 .business-profile-container {
     position: relative;
-    margin-top: auto;
+    z-index: 1;
+    margin: 0 10px 16px;
 }
 
 .user-info:hover {
@@ -186,23 +175,39 @@ body {
     white-space: nowrap;
 }
 
+.user-details {
+    min-width: 0;
+    flex: 1;
+}
+
 .user-details small {
+    display: block;
+    overflow: hidden;
     font-size: 12px;
     color: var(--muted-color, #64748b);
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .business-profile-chevron {
-    margin-left: auto;
+    flex: 0 0 auto;
     color: var(--muted-color, #64748b);
     font-size: 12px;
+    transition: transform 0.18s ease;
+}
+
+.user-info[aria-expanded="true"] .business-profile-chevron {
+    transform: rotate(180deg);
 }
 
 .business-profile-popover {
     position: absolute;
     z-index: 30;
-    bottom: calc(100% + 10px);
-    left: 12px;
+    top: calc(100% + 8px);
+    left: 0;
     width: min(320px, calc(100vw - 32px));
+    max-height: calc(100vh - 140px);
+    overflow-y: auto;
     padding: 22px;
     border: 1px solid var(--border-color, #e2e8f0);
     border-radius: 14px;

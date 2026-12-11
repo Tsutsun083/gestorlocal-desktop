@@ -90,6 +90,7 @@ export function mostrarNotificacion(mensaje, tipo = 'success') {
 // ============================================
 export function mostrarModalTasa() {
     cerrarTodosLosModales();
+    const moneda = configuracion.moneda_local || 'VES';
     
     const modal = document.createElement('div');
     modal.className = 'modal';
@@ -97,11 +98,11 @@ export function mostrarModalTasa() {
     
     modal.innerHTML = `
         <div class="modal-content" style="width: 400px;">
-            <h3>💰 Actualizar Tasa BCV</h3>
-            <p>Tasa actual: <strong>${configuracion.tasa_bcv.toFixed(2)} Bs/$</strong></p>
+            <h3>💰 Actualizar Tasa de Cambio</h3>
+            <p>Tasa actual: <strong>${Number(configuracion.tasa_bcv).toFixed(2)} ${moneda}/USD</strong></p>
             
             <div class="form-group">
-                <label>Nueva tasa:</label>
+                <label>Nueva tasa (${moneda} por USD):</label>
                 <input type="number" id="nueva-tasa" step="0.01" min="1" 
                        value="${configuracion.tasa_bcv}" class="form-control" autofocus>
             </div>
@@ -156,6 +157,64 @@ export function mostrarModalTasa() {
     });
     
     document.getElementById('nueva-tasa').focus();
+}
+
+// Solicita la tasa de la nueva moneda antes de aplicarla.
+// Devuelve el número ingresado o null si el usuario cancela.
+export function solicitarTasaCambio(moneda) {
+    cerrarTodosLosModales();
+
+    return new Promise(resolve => {
+        const modal = document.createElement('div');
+        modal.className = 'modal';
+        modal.setAttribute('data-tipo', 'tasa-cambio');
+
+        modal.innerHTML = `
+            <div class="modal-content" style="width: 440px;">
+                <h3>Actualizar tasa para ${moneda}</h3>
+                <p>La tasa anterior corresponde a otra moneda y no se reutiliza.</p>
+                <p>Indica cuántos <strong>${moneda}</strong> equivalen a 1 <strong>USD</strong>.</p>
+
+                <div class="form-group">
+                    <label for="nueva-tasa-cambio">Nueva tasa (${moneda} por USD):</label>
+                    <input type="number" id="nueva-tasa-cambio" step="0.01" min="0.01"
+                           placeholder="Ej. 1200" class="form-control" autofocus>
+                </div>
+
+                <div class="modal-actions">
+                    <button class="btn btn-secondary" id="cancelar-tasa-cambio">Cancelar</button>
+                    <button class="btn btn-primary" id="guardar-tasa-cambio">Aplicar cambio</button>
+                </div>
+            </div>
+        `;
+
+        const cerrar = valor => {
+            modal.remove();
+            resolve(valor);
+        };
+
+        document.body.appendChild(modal);
+
+        document.getElementById('cancelar-tasa-cambio').addEventListener('click', () => cerrar(null));
+        document.getElementById('guardar-tasa-cambio').addEventListener('click', () => {
+            const nuevaTasa = parseFloat(document.getElementById('nueva-tasa-cambio').value);
+            if (!Number.isFinite(nuevaTasa) || nuevaTasa <= 0) {
+                mostrarNotificacion('Ingresa una tasa válida para continuar', 'error');
+                return;
+            }
+            cerrar(nuevaTasa);
+        });
+
+        modal.addEventListener('keydown', event => {
+            if (event.key === 'Escape') {
+                cerrar(null);
+            } else if (event.key === 'Enter') {
+                document.getElementById('guardar-tasa-cambio').click();
+            }
+        });
+
+        document.getElementById('nueva-tasa-cambio').focus();
+    });
 }
 
 // ============================================

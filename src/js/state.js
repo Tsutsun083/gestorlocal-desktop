@@ -5,6 +5,7 @@
 // ============================================
 export let configuracion = { 
     tasa_bcv: 50.00,
+    moneda_local: 'VES',
     nombre_negocio: 'Mi Negocio',
     rif: '',
     pago_movil_info: '',
@@ -40,17 +41,13 @@ export function setCarritoVentas(nuevoCarrito) {
 // FUNCIONES AUXILIARES (PURAS)
 // ============================================
 
-// Calcular precio en Bs (no depende del DOM, solo del estado)
-export function calcularPrecioBs(producto) {
-    if (!producto) return 0;
-    if (!producto.usar_calculo_automatico && producto.precio_manual_bs) {
-        return producto.precio_manual_bs;
-    }
-    const precioUSD = producto.precio_base_usd || 0;
-    const margen = producto.margen_sugerido || 30;
-    const tasa = configuracion.tasa_bcv || 50;
-    return Math.round(precioUSD * (1 + margen/100) * tasa);
+import { calcularPrecioLocal as calcularPrecioConConfiguracion } from './currency.js';
+
+export function calcularPrecioLocal(producto) {
+    return calcularPrecioConConfiguracion(producto, configuracion);
 }
+
+export const calcularPrecioBs = calcularPrecioLocal;
 
 // Redondear cantidad a 3 decimales (útil en ventas)
 export function redondearCantidad(cantidad) {

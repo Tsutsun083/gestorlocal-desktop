@@ -1,6 +1,7 @@
 // productos.js - Funciones para la gestión de productos
 
 import { productos, categorias, configuracion, setProductos, calcularPrecioBs } from './state.js';
+import { formatoMoneda, formatoUSD, monedaDeProducto } from './currency.js';
 import { getProductos, addProducto, buscarProductosFiltros, updateProducto, deleteProducto, getProveedores } from './database.js';
 import { crearModal, cerrarTodosLosModales, mostrarNotificacion } from './ui.js';
 
@@ -73,7 +74,7 @@ export async function loadProductos() {
                         </select>
                     </div>
                     <div class="productos-filtro-field productos-precio-rango">
-                        <label>Rango de precio (Bs)</label>
+                        <label>Rango de precio (${configuracion.moneda_local || 'VES'})</label>
                         <div>
                             <input type="number" id="filtro-precio-min" class="form-control" placeholder="Mínimo" step="1">
                             <input type="number" id="filtro-precio-max" class="form-control" placeholder="Máximo" step="1">
@@ -146,9 +147,12 @@ export async function loadProductos() {
         const stockActual = Number(p.stock_actual) || 0;
         const stockMinimo = Number(p.stock_minimo) || 5;
         const stockBajo = stockActual <= stockMinimo;
-        const precioBs = calcularPrecioBs(p);
-        const tasa = Number(configuracion.tasa_bcv) || 50;
-        const precioUsd = precioBs / tasa;
+        const precioLocal = calcularPrecioBs(p);
+        const esAuto = Boolean(p.usar_calculo_automatico);
+        const monedaPrecio = monedaDeProducto(p, configuracion.moneda_local);
+        const tasa = Number(configuracion.tasa_bcv) || 1;
+        const precioUsd = esAuto ? precioLocal / tasa : null;
+        const monedaDistinta = !esAuto && monedaPrecio !== configuracion.moneda_local;
         const estadoStock = stockActual === 0
             ? 'Sin stock'
             : stockBajo ? 'Stock bajo' : 'Normal';
@@ -166,8 +170,10 @@ export async function loadProductos() {
                 </div>
                 <h4 class="producto-admin-nombre">${escapeHtml(p.nombre)}</h4>
                 <div class="producto-admin-precio">
-                    <strong>${precioBs.toLocaleString('es-VE')} Bs</strong>
-                    <span>≈ $${precioUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD</span>
+                    <strong>${formatoMoneda(precioLocal, monedaPrecio)}</strong>
+                    ${esAuto
+                        ? `<span>≈ ${formatoUSD(precioUsd)}</span>`
+                        : `<span>Precio fijo${monedaDistinta ? ` · revisar: moneda activa ${configuracion.moneda_local}` : ''}</span>`}
                 </div>
                 <div class="producto-admin-stock-info">
                     <span><i class="fas fa-cubes" aria-hidden="true"></i> Stock actual</span>
@@ -309,6 +315,8 @@ export async function mostrarFormularioProducto(producto = null) {
             ${p.nombre_empresa}
         </option>`
     ).join('');
+
+    const monedaFijo = producto?.precio_manual_moneda || configuracion.moneda_local || 'VES';
     
     const contenido = `
         <div class="form-group">
@@ -364,7 +372,7 @@ export async function mostrarFormularioProducto(producto = null) {
                     Automático (USD + Margen)
                 </option>
                 <option value="fijo" ${(producto && !producto.usar_calculo_automatico) ? 'selected' : ''}>
-                    Precio fijo en Bs
+                    Precio fijo en moneda local
                 </option>
             </select>
         </div>
@@ -381,15 +389,22 @@ export async function mostrarFormularioProducto(producto = null) {
                        value="${producto?.margen_sugerido || 30}" class="form-control">
             </div>
             <div class="preview-price" id="preview-auto" style="padding:10px; border-radius:4px;">
-                Precio estimado: <strong>0 Bs</strong>
+                Precio estimado: <strong>0</strong>
             </div>
         </div>
         
         <div id="fijo-fields" style="display:${(producto && !producto.usar_calculo_automatico) ? 'block' : 'none'};">
             <div class="form-group">
-                <label>Precio fijo (Bs)</label>
-                <input type="number" id="producto-precio-fijo" min="0" 
-                       value="${producto?.precio_manual_bs || ''}" class="form-control" placeholder="0">
+                <label>Precio fijo</label>
+                <div style="display:flex; gap:8px;">
+                    <input type="number" id="producto-precio-fijo" min="0" 
+                           value="${producto?.precio_manual_bs || ''}" class="form-control" placeholder="0">
+                    <select id="producto-precio-fijo-moneda" class="form-control" style="max-width:110px;">
+                        <option value="VES" ${monedaFijo === 'VES' ? 'selected' : ''}>VES</option>
+                        <option value="ARS" ${monedaFijo === 'ARS' ? 'selected' : ''}>ARS</option>
+                    </select>
+                </div>
+                <small>El producto solo se podrá vender cuando la moneda activa coincida con esta.</small>
             </div>
         </div>
         
@@ -430,10 +445,13 @@ export async function mostrarFormularioProducto(producto = null) {
         if (document.getElementById('producto-tipo').value !== 'auto') return;
         const usd = parseFloat(document.getElementById('producto-precio-usd').value) || 0;
         const margen = parseFloat(document.getElementById('producto-margen').value) || 30;
-        const tasa = configuracion.tasa_bcv || 50;
-        const precio = Math.round(usd * (1 + margen/100) * tasa);
+        const precio = calcularPrecioBs({
+            usar_calculo_automatico: 1,
+            precio_base_usd: usd,
+            margen_sugerido: margen
+        });
         document.getElementById('preview-auto').innerHTML = 
-            `Precio estimado: <strong>${precio.toLocaleString()} Bs</strong> (tasa: ${tasa})`;
+            `Precio estimado: <strong>${formatoMoneda(precio, configuracion.moneda_local)}</strong> (tasa: ${Number(configuracion.tasa_bcv) || 0} ${configuracion.moneda_local}/USD)`;
     };
     
     document.getElementById('producto-tipo').addEventListener('change', (e) => {
@@ -482,13 +500,20 @@ export async function mostrarFormularioProducto(producto = null) {
             productoData.precio_base_usd = precioUSD;
             productoData.margen_sugerido = parseInt(document.getElementById('producto-margen').value) || 30;
             productoData.precio_manual_bs = null;
+            productoData.precio_manual_moneda = null;
         } else {
             const precioFijo = parseFloat(document.getElementById('producto-precio-fijo').value);
+            const monedaFijoSeleccionada = document.getElementById('producto-precio-fijo-moneda').value;
             if (isNaN(precioFijo) || precioFijo <= 0) {
                 mostrarNotificacion('⚠️ Ingrese un precio fijo válido', 'error');
                 return;
             }
+            if (monedaFijoSeleccionada !== 'VES' && monedaFijoSeleccionada !== 'ARS') {
+                mostrarNotificacion('⚠️ Seleccione una moneda válida para el precio fijo', 'error');
+                return;
+            }
             productoData.precio_manual_bs = precioFijo;
+            productoData.precio_manual_moneda = monedaFijoSeleccionada;
             productoData.precio_base_usd = null;
             productoData.margen_sugerido = null;
         }

@@ -8,7 +8,7 @@ let productos = [];
 
 // Cuando el DOM está listo
 document.addEventListener('DOMContentLoaded', function() {
-    console.log('✅ GestorLocal cargado');
+    console.log('✅ GestoGo cargado');
     
     if (window.electronAPI) {
         console.log('🔌 electronAPI disponible');

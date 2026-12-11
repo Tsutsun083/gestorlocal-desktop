@@ -6,8 +6,14 @@ yarn.lock
 # Base de datos (no subir archivos .db)
 *.db
 *.db-journal
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
+
+# Respaldos temporales de restauración
+.gestogo-restore_*
+.gestorlocal-restore_*
 
 # Archivos de compilación
 dist/

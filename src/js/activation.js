@@ -73,7 +73,7 @@ form.addEventListener('submit', async event => {
             return;
         }
         message.textContent = 'Licencia activada. Abriendo el sistema...';
-        window.location.replace('index.html');
+        window.location.replace(result.requiereConsentimientoLegal ? 'legal.html' : 'index.html');
     } catch (error) {
         console.error('Error activando la licencia:', error);
         message.textContent = error.message || 'No se pudo validar la llave.';
@@ -88,7 +88,7 @@ async function cargarEstadoLicencia() {
         trialAvailable = estado.trialAvailable === true;
         trialButton.disabled = !trialAvailable;
         if (estado.estado === 'completa' || estado.estado === 'prueba_activa') {
-            window.location.replace('index.html');
+            window.location.replace(estado.requiereConsentimientoLegal ? 'legal.html' : 'index.html');
             return;
         }
         if (estado.estado === 'prueba_vencida') {

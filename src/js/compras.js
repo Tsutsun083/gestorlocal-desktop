@@ -4,6 +4,17 @@ import { productos } from './state.js';
 import { configuracion } from './state.js';
 import { getProveedores, addProveedor, updateProveedor, deleteProveedor, crearOrdenCompra, recibirOrden, getOrdenesCompra, getOrdenDetalle, updateOrdenCompra, updateOrdenCompleta } from './database.js';
 import { crearModal, cerrarTodosLosModales, mostrarNotificacion } from './ui.js';
+import { formatoMoneda, formatoUSD } from './currency.js';
+
+function tasaValida(tasa) {
+  const cotizacion = Number(tasa);
+  return Number.isFinite(cotizacion) && cotizacion > 0 ? cotizacion : null;
+}
+
+function equivalenteLocal(valorUsd, tasa, moneda) {
+  const cotizacion = tasaValida(tasa);
+  return cotizacion ? formatoMoneda(Number(valorUsd || 0) * cotizacion, moneda || 'VES') : '';
+}
 
 // ============================================
 // PÁGINA DE COMPRAS
@@ -48,7 +59,7 @@ async function cargarListaOrdenes() {
           <th>Proveedor</th>
           <th>Fecha</th>
           <th>Estado</th>
-          <th>Total</th>
+          <th>Total (USD)</th>
           <th>Acciones</th>
         </tr>
       </thead>
@@ -59,7 +70,10 @@ async function cargarListaOrdenes() {
             <td>${orden.nombre_empresa || 'N/D'}</td>
             <td>${new Date(orden.fecha_orden).toLocaleDateString()}</td>
             <td>${orden.estado}</td>
-            <td>${orden.total?.toFixed(2) || '0.00'} Bs</td>
+            <td>
+              ${formatoUSD(orden.total || 0)}
+              <br><small>≈ ${equivalenteLocal(orden.total, orden.tasa_bcv, orden.moneda_local)}</small>
+            </td>
             <td>
               ${orden.estado === 'pendiente' || orden.estado === 'parcial' ? `
                 ${orden.estado === 'pendiente' ? `<button class="btn-icon btn-editar" data-id="${orden.id}" title="Editar">✏️</button>` : ''}
@@ -234,7 +248,8 @@ function mostrarModalProveedor(proveedor = null) {
 // ============================================
 async function mostrarModalNuevaOrden() {
   const proveedores = await getProveedores();
-  const tasaBCV = configuracion.tasa_bcv || 50;
+  const monedaActiva = configuracion.moneda_local || 'VES';
+  const tasaBCV = tasaValida(configuracion.tasa_bcv) || 1;
   const opcionesProveedores = proveedores.map(p => `<option value="${p.id}">${p.nombre_empresa}</option>`).join('');
 
   let items = [];
@@ -263,14 +278,15 @@ async function mostrarModalNuevaOrden() {
           <th>Producto</th>
           <th>Cantidad</th>
           <th>Precio Unitario (USD)</th>
-          <th>Subtotal (Bs)</th>
+          <th>Subtotal (USD)</th>
+          <th>Equivalente (${monedaActiva})</th>
           <th></th>
         </tr>
       </thead>
       <tbody id="tabla-items-orden"></tbody>
     </table>
     <div style="text-align: right; font-weight: bold; margin-top: 10px;">
-      Total: <span id="total-orden">0</span> Bs
+      Total: <span id="total-orden">—</span>
     </div>
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="this.closest('.modal').remove()">Cancelar</button>
@@ -288,21 +304,22 @@ async function mostrarModalNuevaOrden() {
   const resultadosDiv = document.getElementById('resultados-busqueda-orden');
 
 function actualizarTabla() {
-  const tasa = configuracion.tasa_bcv || 50;
+  const tasa = tasaValida(configuracion.tasa_bcv) || 1;
   tbody.innerHTML = items.map((item, index) => {
-    const subtotalBs = (item.cantidad * item.precio) * tasa;
+    const subtotalUsd = item.cantidad * item.precio;
     return `
       <tr>
         <td>${item.nombre}</td>
         <td><input type="number" step="0.01" min="0.01" value="${item.cantidad}" class="form-control" style="width:80px;" data-index="${index}" data-campo="cantidad"></td>
         <td><input type="number" step="0.01" min="0" value="${item.precio}" class="form-control" style="width:100px;" data-index="${index}" data-campo="precio"></td>
-        <td>${subtotalBs.toFixed(2)} Bs</td>
+        <td>${formatoUSD(subtotalUsd)}</td>
+        <td>${formatoMoneda(subtotalUsd * tasa, monedaActiva)}</td>
         <td><button class="btn-icon btn-delete" data-index="${index}">🗑️</button></td>
       </tr>
     `;
   }).join('');
-  const totalBs = items.reduce((sum, i) => sum + ((i.cantidad * i.precio) * tasa), 0);
-  totalSpan.textContent = totalBs.toFixed(2) + ' Bs';
+  const totalUsd = items.reduce((sum, i) => sum + (i.cantidad * i.precio), 0);
+  totalSpan.textContent = `${formatoUSD(totalUsd)} · ≈ ${formatoMoneda(totalUsd * tasa, monedaActiva)}`;
 }
 
   buscador.addEventListener('input', (e) => {
@@ -436,6 +453,9 @@ async function mostrarModalRecibirOrden(ordenId) {
       cantidadRecibir: item.cantidad - (item.cantidad_recibida || 0)
     }));
 
+    const monedaOrden = items[0]?.orden_moneda_local || configuracion.moneda_local || 'VES';
+    const tasaOrden = tasaValida(items[0]?.orden_tasa_bcv) || tasaValida(configuracion.tasa_bcv) || 1;
+
     const contenido = `
       <h4>Recibir productos de la orden #${ordenId}</h4>
       <p>Modifique las cantidades si es necesario. Solo se recibirán los productos con cantidad > 0.</p>
@@ -447,6 +467,7 @@ async function mostrarModalRecibirOrden(ordenId) {
             <th>Ya recibida</th>
             <th>Cantidad a recibir</th>
             <th>Precio unitario (USD)</th>
+            <th>Equivalente (${monedaOrden})</th>
           </tr>
         </thead>
         <tbody id="tabla-recibir-orden">
@@ -458,7 +479,8 @@ async function mostrarModalRecibirOrden(ordenId) {
               <td>
                 <input type="number" step="0.01" min="0" max="${item.cantidadRecibir}" value="${item.cantidadRecibir}" class="form-control cantidad-recibir" style="width:100px;" data-index="${idx}">
               </td>
-              <td>${item.precio_unitario} USD</td>
+              <td>${formatoUSD(item.precio_unitario)}</td>
+              <td>${formatoMoneda(Number(item.precio_unitario) * tasaOrden, monedaOrden)}</td>
             </tr>
           `).join('')}
         </tbody>
@@ -536,42 +558,47 @@ async function mostrarDetalleOrden(ordenId) {
       return;
     }
 
-    // Obtener la tasa BCV actual
-    const tasa = configuracion.tasa_bcv || 50;
+    // La tasa y la moneda se congelaron al crear la orden.
+    const monedaOrden = items[0]?.orden_moneda_local || configuracion.moneda_local || 'VES';
+    const tasa = tasaValida(items[0]?.orden_tasa_bcv) || tasaValida(configuracion.tasa_bcv) || 1;
 
-    // Calcular total en USD y luego en Bs
+    // Los precios de compra se guardan en USD; mostramos su equivalente local histórico.
     const totalUSD = items.reduce((sum, item) => sum + (item.cantidad * item.precio_unitario), 0);
-    const totalBs = totalUSD * tasa;
+    const totalLocal = totalUSD * tasa;
 
     // Crear el contenido HTML del modal
     const contenido = `
       <h4>Productos de la orden #${ordenId}</h4>
+      <p>Tasa de la orden: <strong>${tasa.toFixed(2)} ${monedaOrden}/USD</strong></p>
       <table class="productos-table" style="width:100%; margin-top: 10px;">
         <thead>
           <tr>
             <th>Producto</th>
             <th>Cantidad</th>
             <th>Precio unitario (USD)</th>
-            <th>Subtotal (Bs)</th>
+            <th>Subtotal (USD)</th>
+            <th>Equivalente (${monedaOrden})</th>
           </tr>
         </thead>
         <tbody>
           ${items.map(item => {
-            const subtotalBs = (item.cantidad * item.precio_unitario) * tasa;
+            const subtotalUsd = item.cantidad * item.precio_unitario;
             return `
               <tr>
                 <td>${item.nombre}</td>
                 <td>${item.cantidad}${item.unidad_medida ? ' ' + item.unidad_medida : ''}</td>
-                <td>${item.precio_unitario.toFixed(2)} USD</td>
-                <td>${subtotalBs.toFixed(2)} Bs</td>
+                <td>${formatoUSD(item.precio_unitario)}</td>
+                <td>${formatoUSD(subtotalUsd)}</td>
+                <td>${formatoMoneda(subtotalUsd * tasa, monedaOrden)}</td>
               </tr>
             `;
           }).join('')}
         </tbody>
         <tfoot>
           <tr style="font-weight: bold;">
-            <td colspan="3" style="text-align: right;">TOTAL (Bs):</td>
-            <td>${totalBs.toFixed(2)} Bs</td>
+            <td colspan="3" style="text-align: right;">TOTAL (USD):</td>
+            <td>${formatoUSD(totalUSD)}</td>
+            <td>≈ ${formatoMoneda(totalLocal, monedaOrden)}</td>
           </tr>
         </tfoot>
       </table>
@@ -601,7 +628,8 @@ async function mostrarModalEditarOrden(ordenId) {
   if (!orden) return;
   const detalles = await getOrdenDetalle(ordenId);
   const proveedores = await getProveedores();
-  const tasaBCV = configuracion.tasa_bcv || 50;
+  const monedaOrden = orden.moneda_local || detalles[0]?.orden_moneda_local || configuracion.moneda_local || 'VES';
+  const tasaBCV = tasaValida(orden.tasa_bcv) || tasaValida(detalles[0]?.orden_tasa_bcv) || tasaValida(configuracion.tasa_bcv) || 1;
 
   // Preparar items editables
   let items = detalles.map(d => ({
@@ -633,12 +661,12 @@ async function mostrarModalEditarOrden(ordenId) {
     </div>
     <table class="productos-table">
       <thead>
-        <tr><th>Producto</th><th>Cantidad</th><th>Precio unitario (USD)</th><th>Subtotal (Bs)</th><th></th></tr>
+        <tr><th>Producto</th><th>Cantidad</th><th>Precio unitario (USD)</th><th>Subtotal (USD)</th><th>Equivalente (${monedaOrden})</th><th></th></tr>
       </thead>
       <tbody id="tabla-items-orden"></tbody>
     </table>
     <div style="text-align: right; font-weight: bold; margin-top: 10px;">
-      Total: <span id="total-orden">0</span> Bs
+      Total: <span id="total-orden">—</span>
     </div>
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="this.closest('.modal').remove()">Cancelar</button>
@@ -656,21 +684,21 @@ async function mostrarModalEditarOrden(ordenId) {
   const resultadosDiv = document.getElementById('resultados-busqueda-orden');
 
   function actualizarTabla() {
-    const tasa = configuracion.tasa_bcv || 50;
     tbody.innerHTML = items.map((item, index) => {
-      const subtotalBs = (item.cantidad * item.precio) * tasa;
+      const subtotalUsd = item.cantidad * item.precio;
       return `
         <tr>
           <td>${item.nombre}</td>
           <td><input type="number" step="0.01" min="0.01" value="${item.cantidad}" class="form-control" style="width:80px;" data-index="${index}" data-campo="cantidad"></td>
           <td><input type="number" step="0.01" min="0" value="${item.precio}" class="form-control" style="width:100px;" data-index="${index}" data-campo="precio"></td>
-          <td>${subtotalBs.toFixed(2)} Bs</td>
+          <td>${formatoUSD(subtotalUsd)}</td>
+          <td>${formatoMoneda(subtotalUsd * tasaBCV, monedaOrden)}</td>
           <td><button class="btn-icon btn-delete" data-index="${index}">🗑️</button></td>
         </tr>
       `;
     }).join('');
-    const totalBs = items.reduce((sum, i) => sum + ((i.cantidad * i.precio) * tasa), 0);
-    totalSpan.textContent = totalBs.toFixed(2) + ' Bs';
+    const totalUsd = items.reduce((sum, i) => sum + (i.cantidad * i.precio), 0);
+    totalSpan.textContent = `${formatoUSD(totalUsd)} · ≈ ${formatoMoneda(totalUsd * tasaBCV, monedaOrden)}`;
   }
 
   // Búsqueda de productos (similar a nueva orden)

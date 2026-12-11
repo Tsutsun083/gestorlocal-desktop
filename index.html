@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>GestorLocal Desktop</title>
+    <link rel="icon" type="image/x-icon" href="src/assets/gestogo_favicon.ico">
+    <title>GestoGo</title>
     <link rel="stylesheet" href="src/css/main.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 </head>
@@ -22,7 +23,7 @@
             </button>
         </div>
         <div class="title">
-            <i class="fas fa-store"></i> GestorLocal Desktop
+            <i class="fas fa-store"></i> GestoGo
         </div>
         <div class="app-info">
             <span id="app-version">v1.0.0</span>
@@ -33,43 +34,6 @@
     <div class="app-container">
         <!-- Sidebar -->
         <nav class="sidebar">
-            <div class="logo">
-                <i class="fas fa-bread-slice"></i>
-                <span>GestorLocal</span>
-            </div>
-            
-            <ul class="nav-menu">
-                <li class="nav-item active" data-page="dashboard">
-                    <i class="fas fa-home"></i>
-                    <span>Inicio</span>
-                </li>
-                <li class="nav-item" data-page="productos">
-                    <i class="fas fa-box-open"></i>
-                    <span>Productos</span>
-                </li>
-                <li class="nav-item" data-page="ventas">
-                    <i class="fas fa-cash-register"></i>
-                    <span>Ventas</span>
-                </li>
-                <li class="nav-item" data-page="compras">
-                    <i class="fas fa-truck"></i>
-                    <span>Compras</span>
-                </li>
-                <li class="nav-item" data-page="reportes">
-                    <i class="fas fa-chart-bar"></i>
-                    <span>Reportes</span>
-                </li>
-                  <li class="nav-item" data-page="clientes">
-                    <i class="fas fa-users"></i>
-                    <span>Clientes</span>
-                </li>
-            </ul>
-                <li class="nav-item" data-page="config">
-                    <i class="fas fa-cog"></i>
-                    <span>Configuración</span>
-                </li>
-              
-            
             <div class="business-profile-container" id="business-profile-container">
                 <button type="button" class="user-info" id="business-profile-toggle"
                         aria-expanded="false" aria-controls="business-profile-popover" aria-haspopup="dialog">
@@ -81,7 +45,7 @@
                         <strong id="business-profile-name">Mi Negocio</strong>
                         <small>Ver perfil del negocio</small>
                     </span>
-                    <i class="fas fa-chevron-up business-profile-chevron" aria-hidden="true"></i>
+                    <i class="fas fa-chevron-down business-profile-chevron" aria-hidden="true"></i>
                 </button>
                 <section class="business-profile-popover" id="business-profile-popover"
                          role="dialog" aria-labelledby="business-profile-name-full" hidden>
@@ -104,6 +68,37 @@
                     </dl>
                 </section>
             </div>
+
+            <ul class="nav-menu">
+                <li class="nav-item active" data-page="dashboard">
+                    <i class="fas fa-home"></i>
+                    <span>Inicio</span>
+                </li>
+                <li class="nav-item" data-page="productos">
+                    <i class="fas fa-box-open"></i>
+                    <span>Productos</span>
+                </li>
+                <li class="nav-item" data-page="ventas">
+                    <i class="fas fa-cash-register"></i>
+                    <span>Ventas</span>
+                </li>
+                <li class="nav-item" data-page="compras">
+                    <i class="fas fa-truck"></i>
+                    <span>Compras</span>
+                </li>
+                <li class="nav-item" data-page="reportes">
+                    <i class="fas fa-chart-bar"></i>
+                    <span>Reportes</span>
+                </li>
+                <li class="nav-item" data-page="clientes">
+                    <i class="fas fa-users"></i>
+                    <span>Clientes</span>
+                </li>
+                <li class="nav-item" data-page="config">
+                    <i class="fas fa-cog"></i>
+                    <span>Configuración</span>
+                </li>
+            </ul>
         </nav>
 
         <!-- Contenido principal -->

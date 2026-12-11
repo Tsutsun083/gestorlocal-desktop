@@ -127,7 +127,7 @@ async function mostrarPantallaLogin() {
             <div id="login-overlay" class="login-overlay">
                 <div class="login-card" style="position: relative;">
                     <button id="btn-cerrar-app" style="position: absolute; top: 10px; right: 15px; background: none; border: none; font-size: 20px; cursor: pointer; color: #666;">✖</button>
-                    <h2>🔐 GestorLocal</h2>
+                    <h2>🔐 GestoGo</h2>
                     <p>¡Bienvenido! por favor, identificate.</p>
                     <div class="form-group">
                         <label>Usuario</label>

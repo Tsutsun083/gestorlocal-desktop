@@ -1,6 +1,7 @@
 // clientes.js - Módulo de gestión de clientes y cuentas por cobrar
 import { crearModal, cerrarTodosLosModales, mostrarNotificacion } from './ui.js';
 import { setClienteSeleccionado } from './state.js';
+import { formatoMoneda } from './currency.js';
 import { getClientes, addCliente, abonarDeudaCliente, asignarDeuda, getDetallesDeuda } from './database.js';
 let clientesLista = [];
 
@@ -36,7 +37,8 @@ export async function loadClientes() {
                 </thead>
                 <tbody id="lista-clientes-body">
                     ${clientesLista.map(c => {
-                        const deudaBs = c.deuda || 0;
+                        const deudaBs = Number(c.deuda) || 0;
+                        const monedaDeuda = c.deuda_moneda || 'VES';
                         return `
                         <tr>
                             <td><strong>${c.nombre}</strong></td>
@@ -44,8 +46,8 @@ export async function loadClientes() {
                             <td>${c.telefono || '-'}</td>
                             
                             <td style="font-weight: bold; color: ${deudaBs > 0 ? '#dc2626' : '#059669'};">
-                                ${deudaBs ? deudaBs.toLocaleString('es-VE') : '0'} Bs
-                                ${deudaBs > 0 ? `<button class="btn-icon" onclick="window.mostrarModalDetallesDeuda(${c.id}, '${c.nombre}')" title="Ver detalle de productos fiados" style="margin-left: 8px;"><i class="fas fa-file-invoice-dollar" style="color: #ea580c; font-size: 1.2em;"></i></button>` : ''}
+                                ${deudaBs > 0 ? formatoMoneda(deudaBs, monedaDeuda) : 'Sin deuda'}
+                                ${deudaBs > 0 ? `<button class="btn-icon" onclick="window.mostrarModalDetallesDeuda(${c.id}, '${c.nombre}', '${monedaDeuda}')" title="Ver detalle de productos fiados" style="margin-left: 8px;"><i class="fas fa-file-invoice-dollar" style="color: #ea580c; font-size: 1.2em;"></i></button>` : ''}
                             </td>
                             
                             <td>
@@ -53,6 +55,7 @@ export async function loadClientes() {
                                         data-id="${c.id}" 
                                         data-nombre="${c.nombre}" 
                                         data-deuda="${deudaBs}"
+                                        data-moneda="${monedaDeuda}"
                                         title="Gestionar Deuda">
                                     <i class="fas fa-hand-holding-usd"></i>
                                 </button>
@@ -75,13 +78,14 @@ export async function loadClientes() {
             const id = btn.getAttribute('data-id');
             const nombre = btn.getAttribute('data-nombre');
             const deuda = parseFloat(btn.getAttribute('data-deuda'));
+            const moneda = btn.getAttribute('data-moneda') || 'VES';
             
             if (deuda <= 0) {
                 // Si no debe nada, le tiramos la notificación, pero lo dejamos abrir si quiere fiar
                 mostrarNotificacion('Este cliente está solvente, pero podéis fiarle si queréis.', 'success');
             }
             // ¡Llamamos al modal nuevo!
-            mostrarFormularioAbono(id, nombre, deuda);
+            mostrarFormularioAbono(id, nombre, deuda, moneda);
         });
     });
 
@@ -143,14 +147,15 @@ function mostrarFormularioCliente() {
 // ============================================
 // MODAL: COBRAR DEUDA
 // ============================================
-function mostrarFormularioAbono(id, nombre, deudaActual) {
+function mostrarFormularioAbono(id, nombre, deudaActual, moneda = 'VES') {
+    const monedaDeuda = moneda || 'VES';
     const contenido = `
         <div style="background: #fee2e2; padding: 15px; border-radius: 8px; margin-bottom: 15px;">
-            <p style="margin: 0; color: #991b1b;">Deuda Total: <strong>${deudaActual.toLocaleString('es-VE')} Bs</strong></p>
+            <p style="margin: 0; color: #991b1b;">Deuda Total: <strong>${formatoMoneda(deudaActual, monedaDeuda)}</strong></p>
         </div>
         
         <div class="form-group">
-            <label>Monto a Pagar (Bs) *</label>
+            <label>Monto a Pagar (${monedaDeuda}) *</label>
             <input type="number" id="abono-monto" class="form-control" step="0.01" max="${deudaActual}" value="${deudaActual}">
         </div>
         <div class="form-group">
@@ -173,30 +178,36 @@ function mostrarFormularioAbono(id, nombre, deudaActual) {
         const monto = parseFloat(document.getElementById('abono-monto').value);
         const metodo = document.getElementById('abono-metodo').value;
 
-        if (isNaN(monto) || monto <= 0 || monto > deudaActual) {
+        if (isNaN(monto) || monto <= 0 || monto > deudaActual + 0.000001) {
             mostrarNotificacion('¡Monto inválido, revisa bien los números!', 'error');
             return;
         }
 
         try {
-            await abonarDeudaCliente({ clienteId: id, monto, metodoPago: metodo });
-            mostrarNotificacion('¡Pago registrado!');
+            await abonarDeudaCliente({
+                clienteId: parseInt(id, 10),
+                monto,
+                metodoPago: metodo,
+                moneda: monedaDeuda
+            });
+            mostrarNotificacion(`¡Pago registrado en ${monedaDeuda}!`);
             modal.remove();
             loadClientes();
         } catch (err) {
             console.error(err);
-            mostrarNotificacion('Error procesando el abono', 'error');
+            mostrarNotificacion(err?.message || 'Error procesando el abono', 'error');
         }
     });
 }
 //=============================================
 // MODAL: pagar deuda (cobrar al cliente)
 //=============================================
-function mostrarModalCobro(id, nombre, deudaActual) {
+function mostrarModalCobro(id, nombre, deudaActual, moneda = 'VES') {
+    const monedaDeuda = moneda || 'VES';
     const contenido = `
         <div class="form-group">
-            <p><strong>Deuda de ${nombre}:</strong> ${deudaActual.toFixed(2)} Bs.</p>
-            <label>Monto a Cobrar (Bs.):</label>
+            <p><strong>Deuda de ${nombre}:</strong> ${formatoMoneda(deudaActual, monedaDeuda)}</p>
+            <label>Monto a Cobrar (${monedaDeuda}):</label>
             <input type="number" id="abono-monto" class="form-control" 
                    value="${deudaActual}" step="0.01" max="${deudaActual}">
         </div>
@@ -230,15 +241,16 @@ function mostrarModalCobro(id, nombre, deudaActual) {
             await abonarDeudaCliente({ 
                 clienteId: parseInt(id), 
                 monto, 
-                metodoPago: metodo 
+                metodoPago: metodo,
+                moneda: monedaDeuda
             });
 
-            mostrarNotificacion(`¡Listo! Se cobraron ${monto} Bs. a ${nombre}`);
+            mostrarNotificacion(`¡Listo! Se cobraron ${formatoMoneda(monto, monedaDeuda)} a ${nombre}`);
             modal.remove();
             loadClientes(); // Recargamos la tabla para que se vea el saldo nuevo
         } catch (error) {
             console.error(error);
-            mostrarNotificacion('Hubo un error procesando el pago.', 'error');
+            mostrarNotificacion(error?.message || 'Hubo un error procesando el pago.', 'error');
         }
     });
 }
@@ -276,7 +288,8 @@ export function mostrarModalAsignarDeuda(id, nombre) {
 // ============================================
 // MOSTRAR DETALLES DE LA DEUDA
 // ============================================
-window.mostrarModalDetallesDeuda = async function(id, nombre) {
+window.mostrarModalDetallesDeuda = async function(id, nombre, moneda = 'VES') {
+    const monedaDeuda = moneda || 'VES';
     try {
         const detalles = await getDetallesDeuda(id);
         
@@ -297,15 +310,18 @@ window.mostrarModalDetallesDeuda = async function(id, nombre) {
                             </tr>
                         </thead>
                         <tbody>
-                            ${detalles.map(d => `
+                            ${detalles.map(d => {
+                                const monedaFila = d.moneda_local || monedaDeuda;
+                                return `
                                 <tr>
                                     <td style="color:#64748b;">${new Date(d.fecha).toLocaleDateString('es-VE')}</td>
                                     <td><strong>${d.producto}</strong></td>
                                     <td>${d.cantidad}</td>
-                                    <td>${d.precio_unitario.toLocaleString('es-VE')} Bs</td>
-                                    <td style="color:#dc2626; font-weight:bold;">${d.subtotal.toLocaleString('es-VE')} Bs</td>
+                                    <td>${formatoMoneda(d.precio_unitario, monedaFila)}</td>
+                                    <td style="color:#dc2626; font-weight:bold;">${formatoMoneda(d.subtotal, monedaFila)}</td>
                                 </tr>
-                            `).join('')}
+                            `;
+                            }).join('')}
                         </tbody>
                     </table>
                 </div>
@@ -314,7 +330,7 @@ window.mostrarModalDetallesDeuda = async function(id, nombre) {
 
         const contenido = `
             <div style="margin-bottom: 15px;">
-                <p style="margin:0; color:#64748b;">Historial de productos llevados a crédito por este cliente.</p>
+                <p style="margin:0; color:#64748b;">Historial de productos llevados a crédito por este cliente (${monedaDeuda}).</p>
             </div>
             ${htmlTabla}
             <div class="modal-actions" style="margin-top:20px; text-align:right;">

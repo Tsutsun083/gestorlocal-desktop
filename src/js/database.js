@@ -22,6 +22,14 @@ export async function updateTasaBCV(tasa) {
     return await window.electronAPI.updateTasaBCV(tasa);
 }
 
+export async function updateMonedaLocal(moneda, tasa) {
+    return await window.electronAPI.updateMonedaLocal(moneda, tasa);
+}
+
+export async function getImpactoCambioMoneda(moneda) {
+    return await window.electronAPI.getImpactoCambioMoneda(moneda);
+}
+
 export async function updateConfig(datos) {
     return await window.electronAPI.updateConfig(datos);
 }

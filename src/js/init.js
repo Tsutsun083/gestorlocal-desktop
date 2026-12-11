@@ -9,6 +9,7 @@ export async function cargarDatosIniciales() {
         if (config) {
             setConfiguracion({
                 tasa_bcv: config.tasa_bcv_actual || 50.00,
+                moneda_local: config.moneda_local === 'ARS' ? 'ARS' : 'VES',
                 nombre_negocio: config.nombre_negocio || 'Mi Negocio',
                 rif: config.rif || '',
                 pago_movil_info: config.pago_movil_info || '',
@@ -40,6 +41,7 @@ export async function cargarDatosIniciales() {
 function cargarDatosDemo() {
     setConfiguracion({ 
         tasa_bcv: 50.20, 
+        moneda_local: 'VES',
         nombre_negocio: 'Panadería Demo',
         rif: '',
         pago_movil_info: '',

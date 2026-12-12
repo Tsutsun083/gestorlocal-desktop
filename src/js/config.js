@@ -691,7 +691,7 @@ export function aplicarTemaYColor(tema, colorPrimario) {
             background-color: var(--sidebar-bg);
             border-right-color: var(--border-color);
         }
-        .sidebar .logo, .sidebar .user-info {
+        .sidebar .user-info {
             color: var(--sidebar-text);
         }
         .nav-item {

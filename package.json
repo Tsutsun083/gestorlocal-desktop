@@ -11,10 +11,10 @@
     "start": "electron .",
     "test": "node --test",
     "build:obf": "node scripts/build-obfuscated.js",
-    "build:dir": "node scripts/build-obfuscated.js && electron-builder --win --x64 --dir -c.directories.output=release/win",
-    "build:prod": "node scripts/build-obfuscated.js && electron-builder --win nsis --x64 -c.directories.output=release/win",
+    "build:dir": "node scripts/build-obfuscated.js && electron-builder --win --x64 --dir --publish never -c.directories.output=release/win",
+    "build:prod": "node scripts/build-obfuscated.js && electron-builder --win nsis --x64 --publish never -c.directories.output=release/win",
     "build": "npm run build:prod",
-    "build:linux": "node scripts/build-obfuscated.js && electron-builder --linux deb -c.directories.output=release/linux"
+    "build:linux": "node scripts/build-obfuscated.js && electron-builder --linux deb --publish never -c.directories.output=release/linux"
   },
   "keywords": [],
   "devDependencies": {
@@ -110,7 +110,8 @@
       "maintainer": "Sandev IT Solutions <sandevitsolution@gmail.com>",
       "artifactName": "GestoGo-${version}-${arch}.${ext}",
       "synopsis": "Gestión local de ventas e inventario",
-      "description": "GestoGo - gestión local de ventas e inventario"
+      "description": "GestoGo - gestión local de ventas e inventario",
+      "syncDesktopName": true
     }
   }
 }

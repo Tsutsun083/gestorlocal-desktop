@@ -1,23 +1,116 @@
 {
-  "name": "gestor_local-downloads",
+  "name": "gestogo",
   "version": "1.0.0",
   "description": "GestoGo - gestión local de ventas e inventario",
   "main": "main.js",
+  "author": "Sandev IT Solutions",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "commonjs",
   "scripts": {
-    "build": "electron-builder --win",
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "build:obf": "node scripts/build-obfuscated.js",
+    "build:dir": "node scripts/build-obfuscated.js && electron-builder --win --x64 --dir -c.directories.output=release/win",
+    "build:prod": "node scripts/build-obfuscated.js && electron-builder --win nsis --x64 -c.directories.output=release/win",
+    "build": "npm run build:prod",
+    "build:linux": "node scripts/build-obfuscated.js && electron-builder --linux deb -c.directories.output=release/linux"
   },
   "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
   "devDependencies": {
     "@electron/rebuild": "^4.0.3",
     "electron": "^40.8.0",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "javascript-obfuscator": "^5.12.0"
   },
   "dependencies": {
     "sqlite3": "^5.1.6"
+  },
+  "build": {
+    "appId": "com.sandevit.gestogo",
+    "productName": "GestoGo",
+    "copyright": "Copyright © 2026 Sandev IT Solutions",
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node"
+    ],
+    "compression": "maximum",
+    "npmRebuild": true,
+    "removePackageScripts": true,
+    "removePackageKeywords": true,
+    "directories": {
+      "output": "release/win"
+    },
+    "files": [
+      "dist-obf/**/*",
+      "package.json",
+      "!dist-obf/src/database/**",
+      "!**/*.map",
+      "!**/*.md",
+      "!**/*.test.*",
+      "!**/*.spec.*",
+      "!**/__tests__/**",
+      "!**/.env*",
+      "!**/*.pem",
+      "!**/*.key",
+      "!**/*.p12",
+      "!**/*.pfx",
+      "!**/*.db",
+      "!**/*.db-wal",
+      "!**/*.db-shm",
+      "!**/*.sqlite",
+      "!**/*.sqlite3",
+      "!**/*.tmp",
+      "!**/*.log",
+      "!**/*.bak"
+    ],
+    "extraMetadata": {
+      "main": "dist-obf/main.js"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "src/assets/gestogo_favicon.ico",
+      "artifactName": "GestoGo-Setup-${version}-${arch}.${ext}",
+      "legalTrademarks": "GestoGo",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "GestoGo",
+      "uninstallDisplayName": "GestoGo",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "installerIcon": "src/assets/gestogo_favicon.ico",
+      "uninstallerIcon": "src/assets/gestogo_favicon.ico",
+      "installerHeaderIcon": "src/assets/gestogo_favicon.ico"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Office",
+      "icon": "src/assets/gestor_bodegas_icon_512.png",
+      "maintainer": "Sandev IT Solutions <sandevitsolution@gmail.com>",
+      "artifactName": "GestoGo-${version}-${arch}.${ext}",
+      "synopsis": "Gestión local de ventas e inventario",
+      "description": "GestoGo - gestión local de ventas e inventario"
+    }
   }
 }

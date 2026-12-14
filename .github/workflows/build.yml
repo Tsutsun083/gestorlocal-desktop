@@ -1,0 +1,85 @@
+﻿name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (nsis x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Rebuild native modules for Electron (sqlite3)
+        run: npx --no-install electron-rebuild -f -w sqlite3
+
+      - name: Run tests
+        run: npm test
+
+      - name: Obfuscate and package (Windows)
+        run: npm run build:prod
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gestogo-windows-x64
+          if-no-files-found: error
+          path: |
+            release/win/*.exe
+            release/win/latest*.yml
+
+  build-linux:
+    name: Build Linux (deb x64)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Rebuild native modules for Electron (sqlite3)
+        run: npx --no-install electron-rebuild -f -w sqlite3
+
+      - name: Run tests
+        run: npm test
+
+      - name: Obfuscate and package (Linux .deb)
+        run: npm run build:linux
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gestogo-linux-deb-x64
+          if-no-files-found: error
+          path: |
+            release/linux/*.deb
+            release/linux/latest*.yml

@@ -1,6 +1,5 @@
 # Dependencias - ¡Esto es lo más importante!
 node_modules/
-package-lock.json
 yarn.lock
 
 # Base de datos (no subir archivos .db)
@@ -17,12 +16,19 @@ yarn.lock
 
 # Archivos de compilación
 dist/
+dist-obf/
 out/
 build/
 release/
 
 # Archivos de configuración personal
 .env
+
+# Llaves / certificados (nunca subir)
+*.pem
+*.key
+*.p12
+*.pfx
 .vscode/
 .idea/
 *.log

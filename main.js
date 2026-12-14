@@ -3,7 +3,6 @@ const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
 const fs = require('fs');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
 const { TRIAL_DURATION_MS, calcularEstadoPrueba } = require('./src/main/trialManager');
 const {
   crearBackupValidado,
@@ -17,11 +16,24 @@ const {
   registrarVentaEnTransaccion
 } = require('./src/main/salesTransaction');
 const {
-  crearHuellaEquipo,
   verificarLicenciaFirmada
 } = require('./src/main/licenseManager');
+const { obtenerHwid, getWindowIconPath } = require('./src/main/platform');
 const { migrarMonedaLocal } = require('./src/main/currencyMigration');
 const { LEGAL_DOCUMENTS } = require('./src/legal/legalDocuments');
+
+// Conservar la carpeta de datos histórica aunque el paquete se llame gestogo.
+// Evita perder base de datos, licencia y respaldos de instalaciones anteriores.
+if (app.isPackaged) {
+  const userDataHistorico = path.join(app.getPath('appData'), 'gestor_local-downloads');
+  try {
+    fs.mkdirSync(userDataHistorico, { recursive: true });
+    app.setPath('userData', userDataHistorico);
+  } catch (error) {
+    console.error('No se pudo fijar la carpeta de datos histórica:', error);
+  }
+  console.log = () => {};
+}
 
 const TIPOS_LICENCIA = new Set(['trial', 'full']);
 const MONEDAS_LOCALES = new Set(['VES', 'ARS']);
@@ -102,100 +114,7 @@ function registrarIPCPublico(channel, handler) {
   });
 }
 
-function obtenerUuidConPowerShell() {
-  return new Promise((resolve, reject) => {
-    const script = [
-      "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false",
-      "$ErrorActionPreference = 'Stop'",
-      "$systemUuid = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction Stop | Select-Object -First 1 -ExpandProperty UUID",
-      "[PSCustomObject]@{ SystemUuid = $systemUuid } | ConvertTo-Json -Compress"
-    ].join('; ');
 
-    execFile(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 },
-      (error, stdout) => {
-        if (error) {
-          reject(new Error('No se pudo consultar el identificador del equipo con PowerShell CIM.'));
-          return;
-        }
-
-        let identificadores;
-        try {
-          identificadores = JSON.parse(String(stdout || '').replace(/^\uFEFF/, '').trim());
-        } catch (parseError) {
-          reject(new Error('PowerShell CIM devolvió una respuesta inválida al consultar el identificador.'));
-          return;
-        }
-
-        resolve(identificadores?.SystemUuid);
-      }
-    );
-  });
-}
-
-function obtenerUuidConWmic() {
-  return new Promise((resolve, reject) => {
-    execFile(
-      'wmic',
-      ['csproduct', 'get', 'uuid'],
-      { windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024 },
-      (error, stdout) => {
-        if (error) {
-          reject(new Error('No se pudo consultar el UUID del sistema con WMIC.'));
-          return;
-        }
-
-        const uuidSistema = String(stdout || '')
-          .split(/\r?\n/)
-          .map(line => line.trim())
-          .find(line => line && !/^uuid$/i.test(line));
-        if (!uuidSistema) {
-          reject(new Error('WMIC no devolvió el UUID del sistema.'));
-          return;
-        }
-        resolve(uuidSistema);
-      }
-    );
-  });
-}
-
-async function obtenerHwidDesdeHardware() {
-  let errorPowerShell;
-  try {
-    const uuidSistema = await obtenerUuidConPowerShell();
-    const hwid = crearHuellaEquipo({ uuidSistema });
-    if (hwid) return hwid;
-    errorPowerShell = new Error('PowerShell CIM no devolvió un UUID válido.');
-  } catch (error) {
-    errorPowerShell = error;
-  }
-
-  try {
-    const uuidSistema = await obtenerUuidConWmic();
-    const hwid = crearHuellaEquipo({ uuidSistema });
-    if (hwid) return hwid;
-    throw new Error('WMIC devolvió un UUID genérico o no válido.');
-  } catch (errorWmic) {
-    throw new Error(
-      `No se pudo obtener un UUID válido del sistema. PowerShell: ${errorPowerShell.message} WMIC: ${errorWmic.message}`
-    );
-  }
-}
-
-function obtenerHwid() {
-  if (!hwidPromise) {
-    if (process.platform !== 'win32') {
-      return Promise.reject(new Error('La activación por identificadores de hardware está disponible únicamente en Windows.'));
-    }
-    hwidPromise = obtenerHwidDesdeHardware().catch(error => {
-      hwidPromise = null;
-      throw error;
-    });
-  }
-  return hwidPromise;
-}
 
 async function obtenerEstadoLicencia() {
   await dbReadyPromise;
@@ -331,7 +250,7 @@ function bloquearPorVencimiento() {
   if (db) db.run('DELETE FROM usuario_actual');
   if (mainWindow && !mainWindow.isDestroyed() && !mostrandoActivacion) {
     mostrandoActivacion = true;
-    mainWindow.loadFile('activation.html')
+    mainWindow.loadFile(path.join(__dirname, 'activation.html'))
       .catch(error => console.error('No se pudo mostrar la pantalla de activación:', error))
       .finally(() => { redireccionActivacionEnCurso = false; });
   } else {
@@ -1194,10 +1113,11 @@ function createMainWindow(estadoLicencia) {
     height: 800,
     minWidth: 1000,
     minHeight: 600,
-    icon: path.join(__dirname, 'src/assets/gestogo_favicon.ico'),
+    icon: getWindowIconPath(__dirname),
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      devTools: !app.isPackaged,
       preload: path.join(__dirname, 'preload.js')
     },
     show: false,
@@ -1224,7 +1144,7 @@ function createMainWindow(estadoLicencia) {
     if (licenciaValida && consentimientoLegalAceptado) return;
     event.preventDefault();
     const pagina = licenciaValida ? 'legal.html' : 'activation.html';
-    mainWindow.loadFile(pagina)
+    mainWindow.loadFile(path.join(__dirname, pagina))
       .catch(error => console.error(`No se pudo mostrar ${pagina}:`, error));
   });
   const licenciaValida = licenciaPermiteAcceso(estadoLicencia);
@@ -1232,7 +1152,7 @@ function createMainWindow(estadoLicencia) {
     ? 'activation.html'
     : (consentimientoLegalAceptado ? 'index.html' : 'legal.html');
   mostrandoActivacion = paginaInicial === 'activation.html';
-  mainWindow.loadFile(paginaInicial)
+  mainWindow.loadFile(path.join(__dirname, paginaInicial))
     .catch(error => console.error(`Error cargando ${paginaInicial}:`, error));
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
@@ -2448,6 +2368,9 @@ app.commandLine.appendSwitch('disable-features', 'NetworkService');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 
 app.whenReady().then(async () => {
+  if (app.isPackaged) {
+    Menu.setApplicationMenu(null);
+  }
   try {
     await initDatabase();
   } catch (error) {

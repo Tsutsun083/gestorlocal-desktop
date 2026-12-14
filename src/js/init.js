@@ -25,12 +25,6 @@ export async function cargarDatosIniciales() {
         const prods = await getProductos();
         setProductos(prods || []);
         
-        console.log('✅ Datos cargados:', {
-            config: { ...configuracion, foto_negocio: configuracion.foto_negocio ? '[imagen]' : '' },
-            categorias: cats.length,
-            productos: prods.length
-        });
-        
     } catch (error) {
         console.error('Error cargando datos:', error);
         cargarDatosDemo();

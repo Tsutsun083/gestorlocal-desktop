@@ -284,7 +284,6 @@ export async function loadProductos() {
 
 
     const resultado = await buscarProductosFiltros(filtrosActuales);
-console.log('Resultado del backend:', resultado);
 
     // Carga inicial
     await cargarProductosFiltrados(1);

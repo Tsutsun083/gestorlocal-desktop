@@ -540,7 +540,8 @@ export async function mostrarFormularioProducto(producto = null) {
             
         } catch (error) {
             console.error(error);
-            mostrarNotificacion('❌ Error al guardar', 'error');
+            const mensaje = (error && (error.message || String(error))) || 'Error al guardar';
+            mostrarNotificacion('❌ ' + mensaje, 'error');
         }
     });
     

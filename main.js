@@ -1503,7 +1503,8 @@ registrarIPC('update-producto', ['admin'], async (event, id, producto) => {
       usar_calculo_automatico, precio_manual_bs, precio_manual_moneda, unidad_medida, marca, proveedor_id,
       fecha_vencimiento
     } = producto;
-    if (precio_manual_moneda !== undefined && !MONEDAS_LOCALES.has(precio_manual_moneda)) {
+    // Permitir null/undefined: en precio automatico el frontend envia null (COALESCE conserva el valor existente)
+    if (precio_manual_moneda != null && !MONEDAS_LOCALES.has(precio_manual_moneda)) {
       throw new Error('La moneda del precio fijo no es válida.');
     }
     if ((stock_actual !== undefined && (!Number.isFinite(Number(stock_actual)) || Number(stock_actual) < 0)) ||
